@@ -177,7 +177,7 @@
     "terminal-tasks-open:software": "cv_train"
   },
   "non_empty_task_text_rate": 1.0,
-  "payload_sha256": "f85713a222815a09ebc1fe9be363fdca4836776c5e59af437001027c8e246a7f",
+  "payload_sha256": "fafc930a4fdb5832ba48d5eb120706d07f23b133888bd3b4259d89b5095084f0",
   "per_source_task_counts": {
     "maxxbench": 89,
     "search-swe": 47,
@@ -1170,6 +1170,7 @@
     "Step 5 Preview",
     "Tencent Hy4",
     "anthropic/claude-opus-5",
+    "deepseek/deepseek-v4.1-flash-1017",
     "google/gemini-4-argon",
     "kimi-k3",
     "kimi-k3.1-pro",

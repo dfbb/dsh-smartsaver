@@ -347,12 +347,14 @@ def _grouped_four_way_split(
 
 
 def _compute_manifest_payload_sha256(
+    splits: Mapping[str, Iterable[str]],
     task_to_split: Mapping[str, str],
     task_to_group: Mapping[str, str],
     group_to_split: Mapping[str, str],
 ) -> str:
     canonical = json.dumps(
         {
+            "splits": {str(k): sorted(str(t) for t in v) for k, v in sorted(splits.items())},
             "task_to_split": dict(sorted(task_to_split.items())),
             "task_to_group": dict(sorted(task_to_group.items())),
             "group_to_split": dict(sorted(group_to_split.items())),
@@ -543,6 +545,7 @@ def build_unified_dataset(
 
     rows: list[BenchmarkRow] = []
     unmapped_raw_models: set[str] = set()
+    seen_canonical_actions: dict[tuple[str, str, str | None], tuple[str, str]] = {}
     for (src, task_id, raw_model_id, harness, rec_thinking), group in sorted(
         grouped_trials.items(),
         key=lambda item: (item[0][0], item[0][1], item[0][2], item[0][3], item[0][4] or ""),
@@ -555,6 +558,16 @@ def build_unified_dataset(
         )
         if canonical_model_id is None:
             unmapped_raw_models.add(raw_model_id)
+        else:
+            action_key = (task_id, canonical_model_id, resolved_thinking)
+            prev_source = seen_canonical_actions.get(action_key)
+            if prev_source is not None:
+                raise ValueError(
+                    f"Duplicate canonical mapping collision for (task_id={task_id!r}, "
+                    f"canonical_model_id={canonical_model_id!r}, thinking={resolved_thinking!r}): "
+                    f"{prev_source!r} vs {(raw_model_id, harness)!r}"
+                )
+            seen_canonical_actions[action_key] = (raw_model_id, harness)
 
         resolved_costs = [
             _resolve_trial_cost(rec, canonical_model_id, pricing_table) for rec in group
@@ -640,7 +653,7 @@ def build_unified_dataset(
         else 0.0
     )
     payload_sha256 = _compute_manifest_payload_sha256(
-        task_to_split, task_to_group, group_to_split
+        splits_payload, task_to_split, task_to_group, group_to_split
     )
 
     manifest_doc = {
@@ -699,19 +712,41 @@ def assert_no_split_leakage(
         raise ValueError(f"Unknown split names in allowed_splits: {sorted(unknown_splits)}")
 
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    splits_raw = manifest.get("splits")
     task_to_split: dict[str, str] = manifest.get("task_to_split") or {}
     task_to_group: dict[str, str] = manifest.get("task_to_group") or {}
     group_to_split: dict[str, str] = manifest.get("group_to_split") or {}
 
     expected_sha = manifest.get("payload_sha256")
-    if expected_sha is not None:
-        actual_sha = _compute_manifest_payload_sha256(
-            task_to_split, task_to_group, group_to_split
+    if not isinstance(expected_sha, str) or not expected_sha.strip():
+        raise ValueError("Manifest integrity check failed: missing or empty payload_sha256")
+    if not isinstance(splits_raw, Mapping):
+        raise ValueError("Manifest integrity check failed: missing or invalid splits mapping")
+
+    actual_sha = _compute_manifest_payload_sha256(
+        splits_raw, task_to_split, task_to_group, group_to_split
+    )
+    if actual_sha != expected_sha:
+        raise ValueError(
+            f"Manifest integrity check failed: expected {expected_sha}, got {actual_sha}"
         )
-        if actual_sha != expected_sha:
+
+    reconstructed_from_splits: dict[str, str] = {}
+    for split_name, tids in splits_raw.items():
+        if split_name not in SPLIT_NAMES or not isinstance(tids, list):
             raise ValueError(
-                f"Manifest integrity check failed: expected {expected_sha}, got {actual_sha}"
+                f"Manifest integrity check failed: invalid split entry {split_name!r}"
             )
+        for tid in tids:
+            if not isinstance(tid, str) or tid in reconstructed_from_splits:
+                raise ValueError(
+                    f"Manifest integrity check failed: duplicate or invalid task_id {tid!r} in splits"
+                )
+            reconstructed_from_splits[tid] = split_name
+    if reconstructed_from_splits != task_to_split:
+        raise ValueError(
+            "Manifest integrity check failed: splits lists do not match task_to_split"
+        )
 
     for task_id in task_ids:
         split = task_to_split.get(task_id)

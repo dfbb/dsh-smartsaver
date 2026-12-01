@@ -547,3 +547,157 @@ def test_run_all_benchmark_adapters_executes_sources_sequentially(tmp_path: Path
     assert rc == 0
     assert out_pq.is_file()
     assert out_mf.is_file()
+
+
+def test_duplicate_canonical_mapping_collision_raises_and_harness_key_disambiguates(tmp_path: Path):
+    norm_dir = tmp_path / "normalized"
+    recs = [
+        NormalizedBenchmarkRecord(
+            task_id="swe-1",
+            source_benchmark="search-swe",
+            group_key="search-swe:repo",
+            task_text="Find bug",
+            raw_model_id="deepseek/deepseek-v4.1-flash-1017",
+            harness="Claude Code",
+            thinking="max",
+            trial_id="t-cc",
+            passed=True,
+            failure_type="value_correct",
+            input_tokens=1000,
+            output_tokens=100,
+            cached_tokens=0,
+            cost_usd=0.35,
+            latency_sec=10.0,
+        ),
+        NormalizedBenchmarkRecord(
+            task_id="swe-1",
+            source_benchmark="search-swe",
+            group_key="search-swe:repo",
+            task_text="Find bug",
+            raw_model_id="deepseek/deepseek-v4.1-flash-1017",
+            harness="Codex",
+            thinking="max",
+            trial_id="t-cx",
+            passed=False,
+            failure_type="other",
+            input_tokens=1000,
+            output_tokens=100,
+            cached_tokens=0,
+            cost_usd=0.25,
+            latency_sec=12.0,
+        ),
+    ]
+    write_normalized_jsonl(recs, norm_dir / "search-swe.jsonl")
+
+    pricing = tmp_path / "pricing.json"
+    pricing.write_text('{"deepseek-flash": {"in": 0.15, "cached_in": 0.003, "out": 0.6}}', encoding="utf-8")
+
+    # Unqualified mapping collides across harnesses and must fail fast
+    colliding_mapping = tmp_path / "colliding_mapping.json"
+    colliding_mapping.write_text(
+        json.dumps(
+            {
+                "deepseek/deepseek-v4.1-flash-1017": {
+                    "canonical_model_id": "deepseek-flash",
+                    "thinking": None,
+                    "is_proxy": False,
+                    "proxy_penalty_usd": 0.0,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="collision"):
+        build_unified_dataset(
+            norm_dir,
+            pricing,
+            colliding_mapping,
+            tmp_path / "collide.parquet",
+            tmp_path / "collide_manifest.json",
+        )
+
+    # Harness-scoped mapping keeps single canonical entry and leaves other harnesses unmapped (None)
+    scoped_mapping = tmp_path / "scoped_mapping.json"
+    scoped_mapping.write_text(
+        json.dumps(
+            {
+                "deepseek/deepseek-v4.1-flash-1017|Claude Code": {
+                    "canonical_model_id": "deepseek-flash",
+                    "thinking": None,
+                    "is_proxy": False,
+                    "proxy_penalty_usd": 0.0,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_pq = tmp_path / "scoped.parquet"
+    build_unified_dataset(
+        norm_dir,
+        pricing,
+        scoped_mapping,
+        out_pq,
+        tmp_path / "scoped_manifest.json",
+    )
+    df = pd.read_parquet(out_pq)
+    can = df[df["canonical_model_id"].notna()]
+    assert len(can) == 1
+    assert can.iloc[0]["harness"] == "Claude Code"
+    assert can.iloc[0]["pass_rate"] == pytest.approx(1.0)
+    assert df["canonical_model_id"].isna().sum() == 1
+
+
+def test_manifest_integrity_rejects_missing_empty_sha_and_splits_tampering(tmp_path: Path):
+    norm_dir = tmp_path / "normalized"
+    recs = [
+        NormalizedBenchmarkRecord(
+            task_id=f"t-{i}",
+            source_benchmark="terminal-bench-4.1",
+            group_key=f"terminal-bench-4.1:g-{i}",
+            task_text=f"Task {i}",
+            raw_model_id="raw_ds",
+            harness="cli",
+            trial_id=f"tr-{i}",
+            passed=True,
+            failure_type="value_correct",
+        )
+        for i in range(4)
+    ]
+    write_normalized_jsonl(recs, norm_dir / "tb.jsonl")
+    pricing = tmp_path / "pricing.json"
+    pricing.write_text('{"deepseek-flash": {"in": 0.15, "cached_in": 0.003, "out": 0.6}}', encoding="utf-8")
+    mapping = tmp_path / "mapping.json"
+    mapping.write_text(
+        '{"raw_ds": {"canonical_model_id": "deepseek-flash", "thinking": null, "is_proxy": false, "proxy_penalty_usd": 0.0}}',
+        encoding="utf-8",
+    )
+    out_mf = tmp_path / "manifest.json"
+    build_unified_dataset(norm_dir, pricing, mapping, tmp_path / "out.parquet", out_mf, seed=42)
+
+    base = json.loads(out_mf.read_text(encoding="utf-8"))
+    disc_ids = list(base["splits"]["discovery"])
+    assert disc_ids
+
+    # 1. Deleting payload_sha256 must fail
+    no_sha = {k: v for k, v in base.items() if k != "payload_sha256"}
+    no_sha_path = tmp_path / "no_sha.json"
+    no_sha_path.write_text(json.dumps(no_sha), encoding="utf-8")
+    with pytest.raises(ValueError, match="integrity"):
+        assert_no_split_leakage(disc_ids, no_sha_path, allowed_splits={"discovery"})
+
+    # 2. Empty payload_sha256 must fail
+    empty_sha = {**base, "payload_sha256": ""}
+    empty_sha_path = tmp_path / "empty_sha.json"
+    empty_sha_path.write_text(json.dumps(empty_sha), encoding="utf-8")
+    with pytest.raises(ValueError, match="integrity"):
+        assert_no_split_leakage(disc_ids, empty_sha_path, allowed_splits={"discovery"})
+
+    # 3. Tampering splits lists without modifying task_to_split must fail
+    tampered_splits = json.loads(json.dumps(base))
+    moved = tampered_splits["splits"]["frozen_milestone_holdout"][0]
+    tampered_splits["splits"]["frozen_milestone_holdout"].remove(moved)
+    tampered_splits["splits"]["discovery"].append(moved)
+    tampered_splits_path = tmp_path / "tampered_splits.json"
+    tampered_splits_path.write_text(json.dumps(tampered_splits), encoding="utf-8")
+    with pytest.raises(ValueError, match="integrity"):
+        assert_no_split_leakage(disc_ids, tampered_splits_path, allowed_splits={"discovery"})

@@ -5,7 +5,7 @@
     "is_proxy": false,
     "proxy_penalty_usd": 0.0
   },
-  "deepseek/deepseek-v4.1-flash-1017": {
+  "deepseek/deepseek-v4.1-flash-1017|Claude Code": {
     "canonical_model_id": "deepseek-flash",
     "thinking": null,
     "is_proxy": false,
