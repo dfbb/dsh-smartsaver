@@ -328,4 +328,34 @@ describe("TurnPin & Model-Transition Context Sanitization", () => {
       }),
     ).toThrow(PrefixStabilityError);
   });
+
+  it("allows shared non-cyclic objects across tools/messages while still rejecting true circular references", () => {
+    const sharedSchema = {
+      type: "object",
+      properties: { path: { type: "string" } },
+      required: ["path"],
+    };
+
+    const serialized = serializeStablePrefix({
+      system: "You are DSH.",
+      tools: [
+        { name: "read_file", parameters: sharedSchema },
+        { name: "stat_file", parameters: sharedSchema },
+      ],
+      messages: [
+        { role: "user", content: [{ type: "text", text: "inspect" }] },
+      ],
+    });
+    expect(serialized).toContain("read_file");
+    expect(serialized).toContain("stat_file");
+
+    const cyclicTool: Record<string, unknown> = { name: "bad_tool" };
+    cyclicTool.self = cyclicTool;
+    expect(() =>
+      serializeStablePrefix({
+        system: "You are DSH.",
+        tools: [cyclicTool],
+      }),
+    ).toThrow(/Circular reference detected/);
+  });
 });

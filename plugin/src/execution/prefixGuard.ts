@@ -23,29 +23,41 @@ const VOLATILE_PREFIX_KEYS = new Set<string>([
   "requestId",
 ]);
 
-function assertNoVolatileKeys(value: unknown, path: string, seen: WeakSet<object>): void {
+function assertNoVolatileKeys(
+  value: unknown,
+  path: string,
+  ancestors: WeakSet<object>,
+  visited: WeakSet<object>,
+): void {
   if (typeof value !== "object" || value === null) {
     return;
   }
-  if (seen.has(value)) {
+  if (ancestors.has(value)) {
     throw new PrefixStabilityError(`Circular reference detected in prefix at '${path}'`);
   }
-  seen.add(value);
-
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i += 1) {
-      assertNoVolatileKeys(value[i], `${path}[${i}]`, seen);
-    }
+  if (visited.has(value)) {
     return;
   }
 
-  for (const [key, val] of Object.entries(value)) {
-    if (VOLATILE_PREFIX_KEYS.has(key)) {
-      throw new PrefixStabilityError(
-        `Volatile key '${key}' is forbidden inside cache-stable prefix (${path}.${key})`,
-      );
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        assertNoVolatileKeys(value[i], `${path}[${i}]`, ancestors, visited);
+      }
+    } else {
+      for (const [key, val] of Object.entries(value)) {
+        if (VOLATILE_PREFIX_KEYS.has(key)) {
+          throw new PrefixStabilityError(
+            `Volatile key '${key}' is forbidden inside cache-stable prefix (${path}.${key})`,
+          );
+        }
+        assertNoVolatileKeys(val, `${path}.${key}`, ancestors, visited);
+      }
     }
-    assertNoVolatileKeys(val, `${path}.${key}`, seen);
+    visited.add(value);
+  } finally {
+    ancestors.delete(value);
   }
 }
 
@@ -54,8 +66,9 @@ function assertNoVolatileKeys(value: unknown, path: string, seen: WeakSet<object
  * rejecting any volatile keys (`trace_id`, `traceId`, `timestamp`, `request_id`).
  */
 export function serializeStablePrefix(parts: StablePrefixParts): string {
-  const seen = new WeakSet<object>();
-  assertNoVolatileKeys(parts, "prefix", seen);
+  const ancestors = new WeakSet<object>();
+  const visited = new WeakSet<object>();
+  assertNoVolatileKeys(parts, "prefix", ancestors, visited);
 
   const header = JSON.stringify({
     system: parts.system ?? "",
