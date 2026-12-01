@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from sklearn.tree import DecisionTreeClassifier
 
 from control_plane.api.app import create_app
-from control_plane.api.schemas import RouteRequest, RouteResponse
+from control_plane.api.schemas import FallbackAction, RouteRequest, RouteResponse
 from control_plane.config_loader.loader import ExecutionAction, LoadedConfig, load_config
 from control_plane.jev_client.client import DecisionResult, QuestionSpec
 from control_plane.jev_client.questions import compute_questions_sha256
@@ -1165,3 +1165,333 @@ def test_sandbox_tool_path_traversal_blocked(tmp_path: Path) -> None:
     )
     assert not outside_target.exists()
     assert report.arms["all_flash"].passed_attempts == 1
+
+
+def test_overall_task_deadline_clamps_slow_llm_and_verify_cmd(tmp_path: Path) -> None:
+    cfg = _make_mock_config(tmp_path)
+    seen_timeouts: list[float] = []
+
+    def _timeout_inspect_handler(request: httpx.Request) -> httpx.Response:
+        to_ext = request.extensions.get("timeout", {})
+        if isinstance(to_ext, dict) and isinstance(to_ext.get("read"), (int, float)):
+            seen_timeouts.append(float(to_ext["read"]))
+        time.sleep(0.45)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"role": "assistant", "content": "slow ok"}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 10},
+            },
+        )
+
+    # 1. Verify MultiProtocolLLMClient.complete clamps per-request timeout_sec.
+    with MultiProtocolLLMClient(
+        cfg,
+        pricing_path=_REAL_PRICING_JSON,
+        timeout_sec=60.0,
+        transport=httpx.MockTransport(_timeout_inspect_handler),
+    ) as llm_http:
+        task_llm_timeout = ReplayTask(
+            task_id="t_slow_llm",
+            setup_files={},
+            user_turns=["turn 1", "turn 2", "turn 3"],
+            verify_cmd="exit 0",
+            timeout_sec=1,
+        )
+        rep1 = run_four_baseline_replay(
+            [task_llm_timeout],
+            cfg,
+            sidecar_url="http://mock",
+            repeats=1,
+            llm_client=llm_http,
+            arms=["all_flash"],
+        )
+
+    assert seen_timeouts and all(t <= 1.05 for t in seen_timeouts)
+    rec1 = rep1.attempts_log[0]
+    assert rec1.passed is False
+    assert rec1.failure_type == "timeout"
+    assert rec1.cost_is_lower_bound is True
+
+    # 2. Verify verify_cmd receives remaining_sec (not full task.timeout_sec):
+    #    LLM consumes ~0.65s of a 1s budget, then `sleep 2` must be killed at ~1.0s total.
+    class _SlowThenVerifyHangLLM:
+        def complete(
+            self,
+            action: ExecutionAction,
+            messages: Sequence[Mapping[str, Any]],
+            *,
+            timeout_sec: float | None = None,
+            **kwargs: Any,
+        ) -> LLMCallResult:
+            assert timeout_sec is not None and timeout_sec <= 1.05
+            time.sleep(0.65)
+            return LLMCallResult(
+                text="done",
+                tool_calls=[],
+                input_tokens=100,
+                cached_tokens=0,
+                cache_write_tokens=0,
+                output_tokens=10,
+                cost_usd=0.001,
+                latency_ms=650.0,
+                raw_content_blocks=[],
+            )
+
+    task_verify_remaining = ReplayTask(
+        task_id="t_verify_remaining",
+        setup_files={},
+        user_turns=["do work"],
+        verify_cmd="sleep 2",
+        timeout_sec=1,
+    )
+    t0 = time.monotonic()
+    rep2 = run_four_baseline_replay(
+        [task_verify_remaining],
+        cfg,
+        sidecar_url="http://mock",
+        repeats=1,
+        llm_client=_SlowThenVerifyHangLLM(),
+        arms=["all_flash"],
+    )
+    elapsed2 = time.monotonic() - t0
+    assert elapsed2 < 1.35
+    rec2 = rep2.attempts_log[0]
+    assert rec2.passed is False
+    assert rec2.failure_type == "timeout"
+    assert rec2.cost_is_lower_bound is True
+
+
+def test_adaptive_router_sidecar_failure_falls_back_to_strong_anchor(tmp_path: Path) -> None:
+    cfg = _make_mock_config(tmp_path)
+    task = ReplayTask(
+        task_id="t_sidecar_down",
+        setup_files={"model.txt": ""},
+        user_turns=["turn 1", "turn 2"],
+        verify_cmd="grep -q '^claude-opus-5-5$' model.txt",
+        timeout_sec=10,
+    )
+
+    class _FailingSidecarTransport(httpx.BaseTransport):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            self.calls += 1
+            if self.calls == 1:
+                raise httpx.ReadTimeout("sidecar timed out", request=request)
+            if self.calls == 2:
+                return httpx.Response(503, json={"detail": "sidecar overloaded"})
+            if self.calls == 3:
+                return httpx.Response(200, text="not-json")
+            raise httpx.ConnectError("sidecar down", request=request)
+
+    class _RecordModelLLM:
+        def complete(
+            self,
+            action: ExecutionAction,
+            messages: Sequence[Mapping[str, Any]],
+            **kwargs: Any,
+        ) -> LLMCallResult:
+            has_tool_result = any(m.get("role") == "tool" for m in messages)
+            n_users = sum(1 for m in messages if m.get("role") == "user")
+            if n_users == 1 and not has_tool_result:
+                return LLMCallResult(
+                    text="",
+                    tool_calls=[
+                        ToolCall(
+                            id="w_m",
+                            name="write_file",
+                            arguments={"path": "model.txt", "content": f"{action.model_id}\n"},
+                        )
+                    ],
+                    input_tokens=200,
+                    cached_tokens=0,
+                    cache_write_tokens=200,
+                    output_tokens=20,
+                    cost_usd=0.01,
+                    latency_ms=3.0,
+                    raw_content_blocks=[{"type": "text", "text": "wrote"}],
+                )
+            return LLMCallResult(
+                text="ok",
+                tool_calls=[],
+                input_tokens=300,
+                cached_tokens=200,
+                cache_write_tokens=0,
+                output_tokens=10,
+                cost_usd=0.005,
+                latency_ms=2.0,
+                raw_content_blocks=[{"type": "text", "text": "ok"}],
+            )
+
+    transport = _FailingSidecarTransport()
+    with httpx.Client(transport=transport, base_url="http://sidecar") as route_http:
+        report = run_four_baseline_replay(
+            [task],
+            cfg,
+            sidecar_url="http://sidecar",
+            repeats=2,
+            llm_client=_RecordModelLLM(),
+            route_client=route_http,
+            arms=["adaptive_router"],
+        )
+
+    assert transport.calls == 4
+    metrics = report.arms["adaptive_router"]
+    assert metrics.attempts == 2
+    assert metrics.passed_attempts == 2
+    assert metrics.classifier_cost_usd == 0.0
+    for rec in report.attempts_log:
+        assert rec.passed is True
+        assert rec.classifier_cost_usd == 0.0
+        assert rec.models_used == ["claude-opus-5-5|max", "claude-opus-5-5|max"]
+        assert rec.decision_reasons == ["sidecar_fallback_error", "sidecar_fallback_error"]
+
+
+def test_adaptive_router_intra_turn_fallback_sanitizes_before_calling_cand_and_dedups(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_mock_config(tmp_path)
+    task = ReplayTask(
+        task_id="t_intra_fb",
+        setup_files={"out.txt": ""},
+        user_turns=["write out.txt using tools"],
+        verify_cmd="grep -q '^gpt-6.2-sol$' out.txt",
+        max_tool_steps_per_turn=4,
+        timeout_sec=10,
+    )
+
+    class _DupFallbackRouteClient:
+        def route(self, req: RouteRequest) -> RouteResponse:
+            return RouteResponse(
+                trace_id="rt-fb-1",
+                session_id=req.session_id,
+                route_source="sidecar_routed",
+                selected_model="claude-opus-5-5",
+                thinking="max",
+                fallback_chain=[
+                    # Intentional duplicate of pinned_action to verify deduplication
+                    FallbackAction(model_id="claude-opus-5-5", thinking="max"),
+                    FallbackAction(model_id="gpt-6.2-sol", thinking=None),
+                ],
+                policy_version="v1",
+                bucket="stable",
+                rollout_id="rollout-v1",
+                decision_reason="lowest_expected_loss",
+                clef_called=True,
+                clef_probs={"q1": {"yes": 0.9, "no": 0.05, "unclear": 0.05}},
+                classifier_cost_usd=0.0002,
+                clef_latency_ms=1.0,
+                local_latency_ms=0.5,
+                cache_suppressed_downgrade=False,
+                cache_break=False,
+                expected_cost_usd=0.01,
+                selected_expected_loss=0.02,
+                fallback_triggered=False,
+            )
+
+    call_sequence: list[str] = []
+
+    class _IntraTurnFallbackLLM:
+        def __init__(self) -> None:
+            self.opus_calls = 0
+
+        def complete(
+            self,
+            action: ExecutionAction,
+            messages: Sequence[Mapping[str, Any]],
+            **kwargs: Any,
+        ) -> LLMCallResult:
+            call_sequence.append(action.model_id)
+            if action.model_id == "claude-opus-5-5":
+                self.opus_calls += 1
+                if self.opus_calls == 1:
+                    # Step 0 succeeds on Claude, adding private thinking + signature blocks
+                    return LLMCallResult(
+                        text="",
+                        tool_calls=[
+                            ToolCall(
+                                id="tu_step0",
+                                name="read_file",
+                                arguments={"path": "out.txt"},
+                            )
+                        ],
+                        input_tokens=200,
+                        cached_tokens=0,
+                        cache_write_tokens=200,
+                        output_tokens=25,
+                        cost_usd=0.005,
+                        latency_ms=2.0,
+                        raw_content_blocks=[
+                            {
+                                "type": "thinking",
+                                "thinking": "private opus chain",
+                                "signature": "sig_secret_99",
+                            },
+                            {
+                                "type": "tool_use",
+                                "id": "tu_step0",
+                                "name": "read_file",
+                                "input": {"path": "out.txt"},
+                            },
+                        ],
+                    )
+                # Step 1 fails on Claude; must NOT be retried twice in the same step
+                raise LLMCallError("HTTP 503 overloaded")
+
+            # Fallback candidate gpt-6.2-sol MUST receive sanitized history BEFORE execution
+            serialized = json.dumps(list(messages))
+            assert "private opus chain" not in serialized
+            assert "sig_secret_99" not in serialized
+            assert '"signature"' not in serialized
+
+            has_gpt_write = any(
+                m.get("role") == "tool" and "wrote out.txt" in str(m.get("content"))
+                for m in messages
+            )
+            if not has_gpt_write:
+                return LLMCallResult(
+                    text="",
+                    tool_calls=[
+                        ToolCall(
+                            id="call_gpt_1",
+                            name="write_file",
+                            arguments={"path": "out.txt", "content": f"{action.model_id}\n"},
+                        )
+                    ],
+                    input_tokens=250,
+                    cached_tokens=0,
+                    cache_write_tokens=0,
+                    output_tokens=20,
+                    cost_usd=0.001,
+                    latency_ms=2.0,
+                    raw_content_blocks=[],
+                )
+            return LLMCallResult(
+                text="finished on fallback",
+                tool_calls=[],
+                input_tokens=300,
+                cached_tokens=200,
+                cache_write_tokens=0,
+                output_tokens=10,
+                cost_usd=0.0008,
+                latency_ms=1.5,
+                raw_content_blocks=[],
+            )
+
+    report = run_four_baseline_replay(
+        [task],
+        cfg,
+        sidecar_url="http://mock",
+        repeats=1,
+        llm_client=_IntraTurnFallbackLLM(),
+        route_client=_DupFallbackRouteClient(),
+        arms=["adaptive_router"],
+    )
+
+    assert call_sequence == ["claude-opus-5-5", "claude-opus-5-5", "gpt-6.2-sol", "gpt-6.2-sol"]
+    rec = report.attempts_log[0]
+    assert rec.passed is True
+    assert rec.cache_break_count == 1
+    assert rec.models_used == ["claude-opus-5-5|max", "gpt-6.2-sol|null"]

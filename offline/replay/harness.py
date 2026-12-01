@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import signal
@@ -165,6 +166,7 @@ class AttemptRecord(BaseModel):
     route_calls: int
     llm_calls: int
     models_used: list[str]
+    decision_reasons: list[str] = Field(default_factory=list)
     escalated: bool = False
     cache_break_count: int = 0
     verify_returncode: int | None = None
@@ -318,7 +320,7 @@ def _execute_sandbox_tool(
             if not command:
                 return "Error: command must be non-empty", True, False
             timed_out, rc, stdout, stderr = _run_subprocess_with_pg_kill(
-                command, cwd=sandbox_dir, timeout_sec=max(0.2, shell_timeout_sec)
+                command, cwd=sandbox_dir, timeout_sec=max(0.05, shell_timeout_sec)
             )
             if timed_out:
                 return f"Error: command timed out after {shell_timeout_sec:.1f}s", True, True
@@ -332,6 +334,16 @@ def _execute_sandbox_tool(
         return f"Error: {exc}", True, False
 
 
+def _accepts_kwarg(target: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    )
+
+
 def _invoke_llm_complete(
     llm_client: Any,
     action: ExecutionAction,
@@ -342,6 +354,7 @@ def _invoke_llm_complete(
     max_tokens: int | None = None,
     temperature: float | None = None,
     response_format: Mapping[str, Any] | None = None,
+    timeout_sec: float | None = None,
 ) -> LLMCallResult:
     kwargs: dict[str, Any] = {}
     if system is not None:
@@ -356,42 +369,88 @@ def _invoke_llm_complete(
         kwargs["response_format"] = response_format
 
     if hasattr(llm_client, "complete"):
-        raw = llm_client.complete(action, messages, **kwargs)
+        target_fn = llm_client.complete
     elif callable(llm_client):
-        raw = llm_client(action, messages, **kwargs)
+        target_fn = llm_client
     else:
         raise TypeError("llm_client must provide .complete(...) or be callable")
+
+    if timeout_sec is not None and _accepts_kwarg(target_fn, "timeout_sec"):
+        kwargs["timeout_sec"] = float(timeout_sec)
+
+    raw = target_fn(action, messages, **kwargs)
 
     if isinstance(raw, LLMCallResult):
         return raw
     return LLMCallResult.model_validate(raw)
 
 
+def _sidecar_fallback_response(
+    req: RouteRequest,
+    strong_anchor: ExecutionAction,
+) -> RouteResponse:
+    return RouteResponse(
+        trace_id=f"fb-{req.session_id}-{req.turn_id or '0'}",
+        session_id=req.session_id,
+        route_source="sidecar_fallback",
+        selected_model=strong_anchor.model_id,
+        thinking=strong_anchor.thinking,
+        fallback_chain=[],
+        policy_version="fallback",
+        bucket="stable",
+        rollout_id="fallback",
+        decision_reason="sidecar_fallback_error",
+        clef_called=False,
+        clef_probs={},
+        classifier_cost_usd=0.0,
+        clef_latency_ms=0.0,
+        local_latency_ms=0.0,
+        cache_suppressed_downgrade=False,
+        cache_break=False,
+        expected_cost_usd=0.0,
+        selected_expected_loss=0.0,
+        fallback_triggered=True,
+    )
+
+
 def _call_sidecar_route(
     route_client: Any,
     sidecar_url: str,
     req: RouteRequest,
+    *,
+    strong_anchor: ExecutionAction,
+    timeout_sec: float | None = None,
 ) -> RouteResponse:
-    if hasattr(route_client, "route"):
-        raw = route_client.route(req)
-        return raw if isinstance(raw, RouteResponse) else RouteResponse.model_validate(raw)
-    if hasattr(route_client, "post"):
-        payload = req.model_dump(mode="json")
-        # Support httpx.Client (relative path with base_url) or custom spy with .post(url, json=...)
-        has_base = getattr(route_client, "base_url", None)
-        target = "/v1/route" if has_base else f"{sidecar_url.rstrip('/')}/v1/route"
-        resp = route_client.post(target, json=payload)
-        if hasattr(resp, "raise_for_status"):
-            resp.raise_for_status()
-        data = resp.json() if hasattr(resp, "json") else resp
-        return RouteResponse.model_validate(data)
-    if callable(route_client):
+    has_route = hasattr(route_client, "route")
+    has_post = hasattr(route_client, "post")
+    if not has_route and not has_post and not callable(route_client):
+        raise TypeError("route_client must be an httpx.Client, provide .route/.post, or be callable")
+
+    try:
+        if has_route:
+            raw = route_client.route(req)
+            return raw if isinstance(raw, RouteResponse) else RouteResponse.model_validate(raw)
+        if has_post:
+            payload = req.model_dump(mode="json")
+            has_base = getattr(route_client, "base_url", None)
+            target = "/v1/route" if has_base else f"{sidecar_url.rstrip('/')}/v1/route"
+            post_kwargs: dict[str, Any] = {"json": payload}
+            if timeout_sec is not None and (
+                isinstance(route_client, httpx.Client) or _accepts_kwarg(route_client.post, "timeout")
+            ):
+                post_kwargs["timeout"] = min(10.0, max(0.05, float(timeout_sec)))
+            resp = route_client.post(target, **post_kwargs)
+            if hasattr(resp, "raise_for_status"):
+                resp.raise_for_status()
+            data = resp.json() if hasattr(resp, "json") else resp
+            return RouteResponse.model_validate(data)
         try:
             raw = route_client(req)
         except TypeError:
             raw = route_client(req.model_dump(mode="json"))
         return raw if isinstance(raw, RouteResponse) else RouteResponse.model_validate(raw)
-    raise TypeError("route_client must be an httpx.Client, provide .route/.post, or be callable")
+    except Exception:
+        return _sidecar_fallback_response(req, strong_anchor)
 
 
 def _resolve_execution_action(
@@ -470,6 +529,7 @@ def _run_single_execution_attempt(
     route_calls = 0
     llm_calls = 0
     models_used: list[str] = []
+    decision_reasons: list[str] = []
     cache_break_count = 0
 
     history: list[dict[str, Any]] = []
@@ -487,12 +547,19 @@ def _run_single_execution_attempt(
 
     timed_out = False
     llm_failed_msg: str | None = None
+    verify_err_msg: str | None = None
 
     with tempfile.TemporaryDirectory(prefix=f"replay_{arm}_{task.task_id}_") as tmp_dir:
         sandbox_dir = Path(tmp_dir)
         _populate_sandbox(sandbox_dir, task.setup_files)
 
         for turn_idx, user_turn in enumerate(task.user_turns):
+            remaining_sec = deadline - time.monotonic()
+            if remaining_sec <= 0.0:
+                timed_out = True
+                verify_err_msg = f"attempt timed out before turn {turn_idx} after {task.timeout_sec}s"
+                break
+
             fallback_actions: list[ExecutionAction] = []
 
             if arm == "adaptive_router":
@@ -512,7 +579,13 @@ def _run_single_execution_attempt(
                     ),
                 )
                 t_route0 = time.perf_counter()
-                route_resp = _call_sidecar_route(route_client, sidecar_url, route_req)
+                route_resp = _call_sidecar_route(
+                    route_client,
+                    sidecar_url,
+                    route_req,
+                    strong_anchor=config.strong_anchor,
+                    timeout_sec=remaining_sec,
+                )
                 route_wall_ms = max(0.0, (time.perf_counter() - t_route0) * 1000.0)
                 route_calls += 1
                 clf_cost += float(route_resp.classifier_cost_usd)
@@ -520,6 +593,7 @@ def _run_single_execution_attempt(
                     route_wall_ms,
                     float(route_resp.clef_latency_ms) + float(route_resp.local_latency_ms),
                 )
+                decision_reasons.append(route_resp.decision_reason)
                 pinned_action = _resolve_execution_action(
                     config, route_resp.selected_model, route_resp.thinking
                 )
@@ -534,9 +608,18 @@ def _run_single_execution_attempt(
                     )
                     if route_resp.cache_break or switched_cache:
                         cache_break_count += 1
+                if deadline - time.monotonic() <= 0.0:
+                    timed_out = True
+                    verify_err_msg = f"attempt timed out during route on turn {turn_idx} after {task.timeout_sec}s"
+                    break
 
             elif arm == "shift_router_orig":
                 assert shift_router_ctx is not None
+                remaining_sec = deadline - time.monotonic()
+                if remaining_sec <= 0.0:
+                    timed_out = True
+                    verify_err_msg = f"attempt timed out before judge on turn {turn_idx} after {task.timeout_sec}s"
+                    break
                 judge_prompt = str(shift_router_ctx["judge_prompt"])
                 prompt_cap = int(shift_router_ctx["prompt_cap"])
                 judge_max_tokens = int(shift_router_ctx["judge_max_tokens"])
@@ -557,15 +640,22 @@ def _run_single_execution_attempt(
                         max_tokens=eff_max,
                         temperature=0.0,
                         response_format={"type": "json_object"},
+                        timeout_sec=remaining_sec,
                     )
                     clf_cost += float(judge_res.cost_usd)
                     clf_latency_ms += float(judge_res.latency_ms)
                     verdict = parse_shift_router_judge_reply(judge_res.text)
                 except TimeoutError:
                     timed_out = True
+                    verify_err_msg = f"judge timed out on turn {turn_idx} after {task.timeout_sec}s"
                     break
                 except Exception:
                     verdict = None
+
+                if deadline - time.monotonic() <= 0.0:
+                    timed_out = True
+                    verify_err_msg = f"attempt timed out after judge on turn {turn_idx} after {task.timeout_sec}s"
+                    break
 
                 if verdict is None:
                     sr_fast_streak = 0
@@ -624,64 +714,100 @@ def _run_single_execution_attempt(
             last_turn_output = 0
 
             for _step in range(task.max_tool_steps_per_turn):
-                active_candidates = [pinned_action, *fallback_actions]
+                remaining_sec = deadline - time.monotonic()
+                if remaining_sec <= 0.0:
+                    timed_out = True
+                    verify_err_msg = f"attempt timed out before LLM step after {task.timeout_sec}s"
+                    break
+
+                active_candidates: list[ExecutionAction] = []
+                seen_cand_keys: set[tuple[str, str | None]] = set()
+                for cand in (pinned_action, *fallback_actions):
+                    ckey = (cand.model_id, cand.thinking)
+                    if ckey not in seen_cand_keys:
+                        seen_cand_keys.add(ckey)
+                        active_candidates.append(cand)
+
                 res: LLMCallResult | None = None
                 step_action = pinned_action
+                winning_messages = history
+                winning_idx = 0
                 last_err: Exception | None = None
 
-                for cand in active_candidates:
+                for cand_idx, cand in enumerate(active_candidates):
+                    remaining_sec = deadline - time.monotonic()
+                    if remaining_sec <= 0.0:
+                        timed_out = True
+                        verify_err_msg = f"attempt timed out before LLM call after {task.timeout_sec}s"
+                        break
+                    cand_messages = sanitize_messages_for_transition(history, pinned_action, cand)
                     try:
                         res = _invoke_llm_complete(
                             llm_client,
                             cand,
-                            history,
+                            cand_messages,
                             system=_REPLAY_SYSTEM_PROMPT,
                             tools=_REPLAY_TOOLS,
+                            timeout_sec=remaining_sec,
                         )
                         step_action = cand
+                        winning_messages = cand_messages
+                        winning_idx = cand_idx
                         break
                     except TimeoutError:
                         timed_out = True
+                        verify_err_msg = f"LLM call timed out after {task.timeout_sec}s"
                         break
                     except LLMCallError as exc:
                         last_err = exc
                         continue
+
+                if res is not None:
+                    if step_action != pinned_action:
+                        if (
+                            step_action.model_id != pinned_action.model_id
+                            or step_action.endpoint_family != pinned_action.endpoint_family
+                        ):
+                            cache_break_count += 1
+                        pinned_action = step_action
+                        history = winning_messages
+                        fallback_actions = active_candidates[winning_idx + 1 :]
+                        fb_key = encode_action_key((pinned_action.model_id, pinned_action.thinking))
+                        if not models_used or models_used[-1] != fb_key:
+                            models_used.append(fb_key)
+
+                    llm_calls += 1
+                    exec_cost += float(res.cost_usd)
+                    llm_latency_ms += float(res.latency_ms)
+                    total_input_tok += int(res.input_tokens)
+                    total_cached_tok += int(res.cached_tokens)
+                    total_cache_write_tok += int(res.cache_write_tokens)
+                    total_output_tok += int(res.output_tokens)
+                    last_turn_input = int(res.input_tokens)
+                    last_turn_output = int(res.output_tokens)
+                    if res.text.strip():
+                        last_assistant_text = res.text.strip()
+
+                    history.append(_build_assistant_history_message(pinned_action, res))
 
                 if timed_out:
                     break
                 if res is None:
                     llm_failed_msg = str(last_err or "LLM execution failed")
                     break
-
-                if step_action != pinned_action:
-                    old_pinned = pinned_action
-                    pinned_action = step_action
-                    history = sanitize_messages_for_transition(history, old_pinned, pinned_action)
-                    fb_key = encode_action_key((pinned_action.model_id, pinned_action.thinking))
-                    if not models_used or models_used[-1] != fb_key:
-                        models_used.append(fb_key)
-
-                llm_calls += 1
-                exec_cost += float(res.cost_usd)
-                llm_latency_ms += float(res.latency_ms)
-                total_input_tok += int(res.input_tokens)
-                total_cached_tok += int(res.cached_tokens)
-                total_cache_write_tok += int(res.cache_write_tokens)
-                total_output_tok += int(res.output_tokens)
-                last_turn_input = int(res.input_tokens)
-                last_turn_output = int(res.output_tokens)
-                if res.text.strip():
-                    last_assistant_text = res.text.strip()
-
-                history.append(_build_assistant_history_message(pinned_action, res))
+                if deadline - time.monotonic() <= 0.0:
+                    timed_out = True
+                    verify_err_msg = f"attempt timed out after LLM call after {task.timeout_sec}s"
+                    break
 
                 if not res.tool_calls:
                     break
 
                 for tc in res.tool_calls:
                     remaining_sec = deadline - time.monotonic()
-                    if remaining_sec <= 0:
+                    if remaining_sec <= 0.0:
                         timed_out = True
+                        verify_err_msg = f"attempt timed out before tool call after {task.timeout_sec}s"
                         break
                     tool_out, is_err, tool_timed_out = _execute_sandbox_tool(
                         sandbox_dir,
@@ -698,8 +824,9 @@ def _run_single_execution_attempt(
                             "is_error": is_err,
                         }
                     )
-                    if tool_timed_out:
+                    if tool_timed_out or deadline - time.monotonic() <= 0.0:
                         timed_out = True
+                        verify_err_msg = f"tool call timed out after {task.timeout_sec}s"
                         break
                 if timed_out:
                     break
@@ -721,20 +848,27 @@ def _run_single_execution_attempt(
 
         verify_rc: int | None = None
         verify_timed_out = False
-        verify_err_msg: str | None = llm_failed_msg
+        if llm_failed_msg is not None:
+            verify_err_msg = llm_failed_msg
         if not timed_out and llm_failed_msg is None:
-            t_ver0 = time.perf_counter()
-            verify_timed_out, verify_rc, _v_out, v_err = _run_subprocess_with_pg_kill(
-                task.verify_cmd,
-                cwd=sandbox_dir,
-                timeout_sec=float(task.timeout_sec),
-            )
-            verify_ms = max(0.0, (time.perf_counter() - t_ver0) * 1000.0)
-            if verify_timed_out:
+            remaining_sec = deadline - time.monotonic()
+            if remaining_sec <= 0.0:
                 timed_out = True
-                verify_err_msg = f"verify_cmd timed out after {task.timeout_sec}s"
-            elif verify_rc != 0 and v_err.strip():
-                verify_err_msg = v_err.strip()[:400]
+                verify_err_msg = f"attempt timed out before verify_cmd after {task.timeout_sec}s"
+                verify_ms = 0.0
+            else:
+                t_ver0 = time.perf_counter()
+                verify_timed_out, verify_rc, _v_out, v_err = _run_subprocess_with_pg_kill(
+                    task.verify_cmd,
+                    cwd=sandbox_dir,
+                    timeout_sec=remaining_sec,
+                )
+                verify_ms = max(0.0, (time.perf_counter() - t_ver0) * 1000.0)
+                if verify_timed_out:
+                    timed_out = True
+                    verify_err_msg = f"verify_cmd timed out after {task.timeout_sec}s"
+                elif verify_rc != 0 and v_err.strip():
+                    verify_err_msg = v_err.strip()[:400]
             e2e_wall_ms = (time.monotonic() - attempt_start) * 1000.0
         else:
             verify_ms = 0.0
@@ -780,6 +914,7 @@ def _run_single_execution_attempt(
         route_calls=route_calls,
         llm_calls=llm_calls,
         models_used=models_used,
+        decision_reasons=decision_reasons,
         escalated=False,
         cache_break_count=cache_break_count,
         verify_returncode=verify_rc,
@@ -876,6 +1011,7 @@ def _run_arm_task_repeat(
             route_calls=0,
             llm_calls=flash_rec.llm_calls + strong_rec.llm_calls,
             models_used=[*flash_rec.models_used, *strong_rec.models_used],
+            decision_reasons=[*flash_rec.decision_reasons, *strong_rec.decision_reasons],
             escalated=True,
             cache_break_count=flash_rec.cache_break_count + strong_rec.cache_break_count,
             verify_returncode=strong_rec.verify_returncode,

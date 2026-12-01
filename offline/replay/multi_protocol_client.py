@@ -959,8 +959,16 @@ class MultiProtocolLLMClient:
         max_tokens: int | None = None,
         temperature: float | None = None,
         response_format: Mapping[str, Any] | None = None,
+        timeout_sec: float | None = None,
     ) -> LLMCallResult:
         """Execute one synchronous provider request and parse tokens, cache stats, tool calls, and USD cost."""
+        if timeout_sec is not None:
+            if not math.isfinite(float(timeout_sec)) or float(timeout_sec) <= 0.0:
+                raise TimeoutError(f"LLM request to {action.model_id} timed out")
+            effective_timeout = min(self.timeout_sec, float(timeout_sec))
+        else:
+            effective_timeout = self.timeout_sec
+
         url, headers, body = self.build_request(
             action,
             messages,
@@ -972,7 +980,12 @@ class MultiProtocolLLMClient:
         )
         t0 = time.perf_counter()
         try:
-            resp = self._client.post(url, headers=headers, json=body)
+            resp = self._client.post(
+                url,
+                headers=headers,
+                json=body,
+                timeout=httpx.Timeout(effective_timeout),
+            )
         except httpx.TimeoutException as exc:
             raise TimeoutError(f"LLM request to {action.model_id} timed out") from exc
         except httpx.HTTPError as exc:
