@@ -1,0 +1,860 @@
+{
+  "$defs": {
+    "BlockedVersionView": {
+      "description": "Serialized blocked version entry.",
+      "properties": {
+        "blocked_at": {
+          "title": "Blocked At",
+          "type": "number"
+        },
+        "bundle_sha256": {
+          "title": "Bundle Sha256",
+          "type": "string"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        },
+        "version": {
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "bundle_sha256",
+        "blocked_at",
+        "reason"
+      ],
+      "title": "BlockedVersionView",
+      "type": "object"
+    },
+    "FallbackAction": {
+      "additionalProperties": false,
+      "description": "Single ordered fallback candidate action.",
+      "properties": {
+        "model_id": {
+          "title": "Model Id",
+          "type": "string"
+        },
+        "thinking": {
+          "anyOf": [
+            {
+              "enum": [
+                "none",
+                "max"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Thinking"
+        }
+      },
+      "required": [
+        "model_id"
+      ],
+      "title": "FallbackAction",
+      "type": "object"
+    },
+    "HealthResponse": {
+      "description": "GET /v1/health response.",
+      "properties": {
+        "active_policy_version": {
+          "title": "Active Policy Version",
+          "type": "string"
+        },
+        "loaded_versions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Loaded Versions",
+          "type": "array"
+        },
+        "schema_version": {
+          "default": "1.0",
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "sqlite_journal_mode": {
+          "title": "Sqlite Journal Mode",
+          "type": "string"
+        },
+        "status": {
+          "const": "ok",
+          "default": "ok",
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "active_policy_version",
+        "loaded_versions",
+        "sqlite_journal_mode"
+      ],
+      "title": "HealthResponse",
+      "type": "object"
+    },
+    "RolloutStateView": {
+      "description": "Serialized rollout state snapshot.",
+      "properties": {
+        "canary_ratio": {
+          "title": "Canary Ratio",
+          "type": "number"
+        },
+        "canary_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Canary Version"
+        },
+        "rollout_id": {
+          "title": "Rollout Id",
+          "type": "string"
+        },
+        "stable_version": {
+          "title": "Stable Version",
+          "type": "string"
+        },
+        "stage": {
+          "title": "Stage",
+          "type": "string"
+        },
+        "stage_started_at": {
+          "title": "Stage Started At",
+          "type": "number"
+        },
+        "updated_at": {
+          "title": "Updated At",
+          "type": "number"
+        }
+      },
+      "required": [
+        "rollout_id",
+        "stable_version",
+        "canary_ratio",
+        "stage",
+        "stage_started_at",
+        "updated_at"
+      ],
+      "title": "RolloutStateView",
+      "type": "object"
+    },
+    "RouteRequest": {
+      "description": "POST /v1/route payload (strips forbidden fields at validation boundary).",
+      "properties": {
+        "cache_provider": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Provider"
+        },
+        "cache_sticky_endpoint_family": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Sticky Endpoint Family"
+        },
+        "cache_sticky_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Sticky Model"
+        },
+        "cache_sticky_model_family": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Sticky Model Family"
+        },
+        "cache_sticky_thinking": {
+          "anyOf": [
+            {
+              "enum": [
+                "none",
+                "max"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Sticky Thinking"
+        },
+        "cache_ttl_sec": {
+          "default": 300.0,
+          "minimum": 0.0,
+          "title": "Cache Ttl Sec",
+          "type": "number"
+        },
+        "candidate_models": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Candidate Models"
+        },
+        "expected_new_input_tokens": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Expected New Input Tokens",
+          "type": "integer"
+        },
+        "expected_output_tokens": {
+          "default": 1000,
+          "minimum": 0,
+          "title": "Expected Output Tokens",
+          "type": "integer"
+        },
+        "has_attachment": {
+          "default": false,
+          "title": "Has Attachment",
+          "type": "boolean"
+        },
+        "last_turn_timestamp": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Last Turn Timestamp"
+        },
+        "last_two_visible_messages": {
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/VisibleMessage"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "title": "Last Two Visible Messages",
+          "type": "array"
+        },
+        "loaded_skill_prefix": {
+          "default": "",
+          "title": "Loaded Skill Prefix",
+          "type": "string"
+        },
+        "prefix_tokens": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Prefix Tokens",
+          "type": "integer"
+        },
+        "request_text": {
+          "default": "",
+          "title": "Request Text",
+          "type": "string"
+        },
+        "seconds_since_last_turn": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Seconds Since Last Turn"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        },
+        "turn_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Turn Id"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "title": "RouteRequest",
+      "type": "object"
+    },
+    "RouteResponse": {
+      "description": "POST /v1/route authoritative response.",
+      "properties": {
+        "bucket": {
+          "enum": [
+            "stable",
+            "canary"
+          ],
+          "title": "Bucket",
+          "type": "string"
+        },
+        "cache_break": {
+          "title": "Cache Break",
+          "type": "boolean"
+        },
+        "cache_suppressed_downgrade": {
+          "title": "Cache Suppressed Downgrade",
+          "type": "boolean"
+        },
+        "classifier_cost_usd": {
+          "title": "Classifier Cost Usd",
+          "type": "number"
+        },
+        "clef_called": {
+          "title": "Clef Called",
+          "type": "boolean"
+        },
+        "clef_latency_ms": {
+          "title": "Clef Latency Ms",
+          "type": "number"
+        },
+        "clef_probs": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "type": "number"
+            },
+            "type": "object"
+          },
+          "title": "Clef Probs",
+          "type": "object"
+        },
+        "decision_reason": {
+          "title": "Decision Reason",
+          "type": "string"
+        },
+        "expected_cost_usd": {
+          "title": "Expected Cost Usd",
+          "type": "number"
+        },
+        "fallback_chain": {
+          "items": {
+            "$ref": "#/$defs/FallbackAction"
+          },
+          "title": "Fallback Chain",
+          "type": "array"
+        },
+        "fallback_triggered": {
+          "default": false,
+          "title": "Fallback Triggered",
+          "type": "boolean"
+        },
+        "local_latency_ms": {
+          "title": "Local Latency Ms",
+          "type": "number"
+        },
+        "policy_version": {
+          "title": "Policy Version",
+          "type": "string"
+        },
+        "rollout_id": {
+          "title": "Rollout Id",
+          "type": "string"
+        },
+        "route_source": {
+          "default": "sidecar_routed",
+          "enum": [
+            "sidecar_routed",
+            "plugin_fail_closed",
+            "sidecar_fallback",
+            "manual_override"
+          ],
+          "title": "Route Source",
+          "type": "string"
+        },
+        "selected_expected_loss": {
+          "title": "Selected Expected Loss",
+          "type": "number"
+        },
+        "selected_model": {
+          "title": "Selected Model",
+          "type": "string"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        },
+        "thinking": {
+          "anyOf": [
+            {
+              "enum": [
+                "none",
+                "max"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Thinking"
+        },
+        "trace_id": {
+          "title": "Trace Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "trace_id",
+        "session_id",
+        "selected_model",
+        "thinking",
+        "fallback_chain",
+        "policy_version",
+        "bucket",
+        "rollout_id",
+        "decision_reason",
+        "clef_called",
+        "clef_probs",
+        "classifier_cost_usd",
+        "clef_latency_ms",
+        "local_latency_ms",
+        "cache_suppressed_downgrade",
+        "cache_break",
+        "expected_cost_usd",
+        "selected_expected_loss"
+      ],
+      "title": "RouteResponse",
+      "type": "object"
+    },
+    "StatusResponse": {
+      "description": "GET /v1/status operational snapshot.",
+      "properties": {
+        "blocked_versions": {
+          "items": {
+            "$ref": "#/$defs/BlockedVersionView"
+          },
+          "title": "Blocked Versions",
+          "type": "array"
+        },
+        "counts": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "title": "Counts",
+          "type": "object"
+        },
+        "decision_model_id": {
+          "title": "Decision Model Id",
+          "type": "string"
+        },
+        "execution_action_count": {
+          "title": "Execution Action Count",
+          "type": "integer"
+        },
+        "loaded_versions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Loaded Versions",
+          "type": "array"
+        },
+        "rollout": {
+          "$ref": "#/$defs/RolloutStateView"
+        },
+        "schema_version": {
+          "default": "1.0",
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "status": {
+          "const": "ok",
+          "default": "ok",
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "rollout",
+        "loaded_versions",
+        "blocked_versions",
+        "counts",
+        "decision_model_id",
+        "execution_action_count"
+      ],
+      "title": "StatusResponse",
+      "type": "object"
+    },
+    "TelemetryRequest": {
+      "description": "POST /v1/telemetry payload (accepts orphan trace_ids from all route sources).",
+      "properties": {
+        "bucket": {
+          "anyOf": [
+            {
+              "enum": [
+                "stable",
+                "canary"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bucket"
+        },
+        "cache_break_count": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Cache Break Count",
+          "type": "integer"
+        },
+        "cache_break_wasted_usd": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Cache Break Wasted Usd",
+          "type": "number"
+        },
+        "cache_hit_ratio": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Hit Ratio"
+        },
+        "classifier_cost_usd": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Classifier Cost Usd",
+          "type": "number"
+        },
+        "clef_error": {
+          "default": false,
+          "title": "Clef Error",
+          "type": "boolean"
+        },
+        "control_plane_error": {
+          "default": false,
+          "title": "Control Plane Error",
+          "type": "boolean"
+        },
+        "created_at": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Created At"
+        },
+        "e2e_latency_ms": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "E2E Latency Ms"
+        },
+        "escalated": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Escalated"
+        },
+        "execution_cost_usd": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Execution Cost Usd",
+          "type": "number"
+        },
+        "extra": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Extra"
+        },
+        "fallback_triggered": {
+          "default": false,
+          "title": "Fallback Triggered",
+          "type": "boolean"
+        },
+        "misroute_suspected": {
+          "default": false,
+          "title": "Misroute Suspected",
+          "type": "boolean"
+        },
+        "policy_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Policy Version"
+        },
+        "retry_count": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Retry Count"
+        },
+        "route_source": {
+          "enum": [
+            "sidecar_routed",
+            "plugin_fail_closed",
+            "sidecar_fallback",
+            "manual_override"
+          ],
+          "title": "Route Source",
+          "type": "string"
+        },
+        "selected_model": {
+          "title": "Selected Model",
+          "type": "string"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        },
+        "thinking": {
+          "anyOf": [
+            {
+              "enum": [
+                "none",
+                "max"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Thinking"
+        },
+        "tool_error_count": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tool Error Count"
+        },
+        "trace_id": {
+          "title": "Trace Id",
+          "type": "string"
+        },
+        "user_correction_signal": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "User Correction Signal"
+        }
+      },
+      "required": [
+        "trace_id",
+        "session_id",
+        "route_source",
+        "selected_model"
+      ],
+      "title": "TelemetryRequest",
+      "type": "object"
+    },
+    "TelemetryResponse": {
+      "description": "POST /v1/telemetry 202 acknowledgement.",
+      "properties": {
+        "event_id": {
+          "title": "Event Id",
+          "type": "integer"
+        },
+        "status": {
+          "const": "accepted",
+          "default": "accepted",
+          "title": "Status",
+          "type": "string"
+        },
+        "trace_id": {
+          "title": "Trace Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "event_id",
+        "trace_id"
+      ],
+      "title": "TelemetryResponse",
+      "type": "object"
+    },
+    "VisibleMessage": {
+      "description": "Sanitized visible conversation turn; drops reasoning, tool outputs, and attachments.",
+      "properties": {
+        "content": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Content"
+        },
+        "role": {
+          "default": "user",
+          "title": "Role",
+          "type": "string"
+        },
+        "text": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text"
+        },
+        "visible": {
+          "default": true,
+          "title": "Visible",
+          "type": "boolean"
+        }
+      },
+      "title": "VisibleMessage",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "endpoints": {
+    "GET /v1/health": {
+      "response": {
+        "$ref": "#/$defs/HealthResponse"
+      },
+      "status_code": 200
+    },
+    "GET /v1/status": {
+      "response": {
+        "$ref": "#/$defs/StatusResponse"
+      },
+      "status_code": 200
+    },
+    "POST /v1/route": {
+      "request": {
+        "$ref": "#/$defs/RouteRequest"
+      },
+      "response": {
+        "$ref": "#/$defs/RouteResponse"
+      },
+      "status_code": 200
+    },
+    "POST /v1/telemetry": {
+      "request": {
+        "$ref": "#/$defs/TelemetryRequest"
+      },
+      "response": {
+        "$ref": "#/$defs/TelemetryResponse"
+      },
+      "status_code": 202
+    }
+  },
+  "title": "ControlPlaneV1Contract",
+  "version": "1.0"
+}
