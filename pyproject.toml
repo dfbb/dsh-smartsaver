@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dsh-smartsaver"
+version = "0.1.0"
+description = "Adaptive LLM router control plane sidecar and offline pipeline for DSH"
+readme = "docs/superpowers/specs/2026-12-01-dsh-adaptive-router-design.md"
+requires-python = ">=3.14"
+dependencies = [
+    "pydantic>=2",
+    "pyyaml",
+    "httpx",
+    "pandas",
+    "pyarrow",
+    "scikit-learn",
+    "scipy",
+    "joblib",
+    "fastapi",
+    "uvicorn",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+]
+
+[project.scripts]
+smartsaver-sidecar = "control_plane.api.app:main"
+
+[tool.setuptools.packages.find]
+include = ["control_plane*", "offline*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
