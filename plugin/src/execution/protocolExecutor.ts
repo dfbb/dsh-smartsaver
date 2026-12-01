@@ -129,6 +129,96 @@ function extractMessageText(msg: ConversationMessage): string {
   return "";
 }
 
+function serializeToolContentToString(content: unknown): string {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (Array.isArray(content)) {
+    const textParts: string[] = [];
+    for (const item of content) {
+      if (isPlainRecord(item) && item.type === "text" && typeof item.text === "string") {
+        textParts.push(item.text);
+      }
+    }
+    if (textParts.length > 0 && textParts.length === content.length) {
+      return textParts.join("\n");
+    }
+  }
+  if (content === undefined || content === null) {
+    return "";
+  }
+  try {
+    return JSON.stringify(content);
+  } catch {
+    return String(content);
+  }
+}
+
+function parseToolArguments(rawArgs: unknown): unknown {
+  if (isPlainRecord(rawArgs) || Array.isArray(rawArgs)) {
+    return rawArgs;
+  }
+  if (typeof rawArgs === "string") {
+    const trimmed = rawArgs.trim();
+    if (!trimmed) {
+      return {};
+    }
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return { raw: rawArgs };
+    }
+  }
+  return {};
+}
+
+function convertOpenAiToolCallsToAnthropic(rawToolCalls: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(rawToolCalls)) {
+    return [];
+  }
+  const out: Record<string, unknown>[] = [];
+  for (let i = 0; i < rawToolCalls.length; i += 1) {
+    const tc = rawToolCalls[i];
+    if (!isPlainRecord(tc)) continue;
+    const fn = isPlainRecord(tc.function) ? tc.function : tc;
+    const name =
+      typeof fn.name === "string"
+        ? fn.name
+        : typeof tc.name === "string"
+          ? tc.name
+          : "";
+    if (!name) continue;
+    const id = typeof tc.id === "string" && tc.id ? tc.id : `call_${i}`;
+    const input =
+      tc.input !== undefined ? tc.input : parseToolArguments(fn.arguments);
+    out.push({ type: "tool_use", id, name, input });
+  }
+  return out;
+}
+
+function pushAnthropicMessageMergingToolResults(
+  target: Record<string, unknown>[],
+  role: "user" | "assistant",
+  blocks: unknown[],
+): void {
+  if (blocks.length === 0) return;
+  const isToolResultOnly =
+    role === "user" &&
+    blocks.every((b) => isPlainRecord(b) && b.type === "tool_result");
+  const prev = target[target.length - 1];
+  if (
+    isToolResultOnly &&
+    prev &&
+    prev.role === "user" &&
+    Array.isArray(prev.content) &&
+    prev.content.every((b) => isPlainRecord(b) && b.type === "tool_result")
+  ) {
+    prev.content = [...prev.content, ...blocks];
+    return;
+  }
+  target.push({ role, content: blocks });
+}
+
 function formatAnthropicMessages(
   messages: readonly ConversationMessage[],
   explicitSystem?: string,
@@ -137,8 +227,8 @@ function formatAnthropicMessages(
   const formatted: Record<string, unknown>[] = [];
 
   for (const msg of messages) {
-    const role = msg.role ?? "user";
-    if (role === "system") {
+    const rawRole = typeof msg.role === "string" ? msg.role.trim().toLowerCase() : "user";
+    if (rawRole === "system") {
       if (explicitSystem === undefined) {
         const text = extractMessageText(msg);
         if (text) systemParts.push(text);
@@ -146,13 +236,79 @@ function formatAnthropicMessages(
       continue;
     }
 
-    const mappedRole = role === "assistant" ? "assistant" : "user";
+    if (rawRole === "tool" || rawRole === "tool_output") {
+      if (
+        Array.isArray(msg.content) &&
+        msg.content.some((b) => isPlainRecord(b) && b.type === "tool_result")
+      ) {
+        pushAnthropicMessageMergingToolResults(formatted, "user", msg.content);
+        continue;
+      }
+      const toolCallId =
+        typeof msg.tool_call_id === "string" && msg.tool_call_id
+          ? msg.tool_call_id
+          : typeof msg.tool_use_id === "string" && msg.tool_use_id
+            ? msg.tool_use_id
+            : "tool_call";
+      const resultContent =
+        typeof msg.content === "string"
+          ? msg.content
+          : Array.isArray(msg.content)
+            ? msg.content
+            : typeof msg.text === "string"
+              ? msg.text
+              : serializeToolContentToString(msg.content);
+      const block: Record<string, unknown> = {
+        type: "tool_result",
+        tool_use_id: toolCallId,
+        content: resultContent,
+      };
+      if (msg.is_error === true) {
+        block.is_error = true;
+      }
+      pushAnthropicMessageMergingToolResults(formatted, "user", [block]);
+      continue;
+    }
+
+    const mappedRole: "user" | "assistant" = rawRole === "assistant" ? "assistant" : "user";
+    const blocks: unknown[] = [];
+
     if (Array.isArray(msg.content)) {
-      formatted.push({ role: mappedRole, content: msg.content });
+      for (const b of msg.content) {
+        if (
+          isPlainRecord(b) &&
+          b.type === "text" &&
+          typeof b.text === "string" &&
+          b.text.length === 0
+        ) {
+          continue;
+        }
+        blocks.push(b);
+      }
     } else {
       const text = typeof msg.content === "string" ? msg.content : extractMessageText(msg);
-      formatted.push({ role: mappedRole, content: [{ type: "text", text }] });
+      if (text.length > 0) {
+        blocks.push({ type: "text", text });
+      }
     }
+
+    if (mappedRole === "assistant" && "tool_calls" in msg) {
+      const existingToolUseIds = new Set(
+        blocks
+          .filter((b) => isPlainRecord(b) && b.type === "tool_use" && typeof b.id === "string")
+          .map((b) => String((b as { id: string }).id)),
+      );
+      for (const toolUse of convertOpenAiToolCallsToAnthropic(msg.tool_calls)) {
+        if (!existingToolUseIds.has(String(toolUse.id))) {
+          blocks.push(toolUse);
+        }
+      }
+    }
+
+    if (blocks.length === 0 && mappedRole === "user") {
+      blocks.push({ type: "text", text: "" });
+    }
+    pushAnthropicMessageMergingToolResults(formatted, mappedRole, blocks);
   }
 
   return {
@@ -161,27 +317,20 @@ function formatAnthropicMessages(
   };
 }
 
-function normalizeOpenAiMessageContent(msg: ConversationMessage): string | DshContentBlock[] {
-  if (typeof msg.content === "string") {
-    return msg.content;
-  }
-  if (Array.isArray(msg.content)) {
-    const cleanedBlocks = msg.content.filter(
-      (b) => !(isPlainRecord(b) && typeof b.type === "string" && PRIVATE_BLOCK_TYPES.has(b.type)),
-    );
-    const allText =
-      cleanedBlocks.length > 0 &&
-      cleanedBlocks.every(
-        (b) => isPlainRecord(b) && b.type === "text" && typeof b.text === "string",
-      );
-    if (allText) {
-      return cleanedBlocks
-        .map((b) => String((b as { text?: unknown }).text ?? ""))
-        .join("\n");
-    }
-    return cleanedBlocks;
-  }
-  return extractMessageText(msg);
+function convertAnthropicToolUseToOpenAi(block: Record<string, unknown>, index: number): Record<string, unknown> {
+  const id = typeof block.id === "string" && block.id ? block.id : `call_${index}`;
+  const name = typeof block.name === "string" ? block.name : "";
+  const rawInput = block.input;
+  const serializedArgs =
+    typeof rawInput === "string" ? rawInput : JSON.stringify(rawInput ?? {});
+  return {
+    id,
+    type: "function",
+    function: {
+      name,
+      arguments: serializedArgs,
+    },
+  };
 }
 
 function formatOpenAiMessages(
@@ -192,20 +341,148 @@ function formatOpenAiMessages(
   if (explicitSystem !== undefined && explicitSystem.length > 0) {
     formatted.push({ role: "system", content: explicitSystem });
   }
+
   for (const msg of messages) {
-    const role = msg.role ?? "user";
-    const entry: Record<string, unknown> = {
+    const role = typeof msg.role === "string" && msg.role ? msg.role : "user";
+    const existingToolCalls = Array.isArray(msg.tool_calls) ? [...msg.tool_calls] : [];
+
+    if (Array.isArray(msg.content)) {
+      const cleaned = msg.content.filter(
+        (b) => !(isPlainRecord(b) && typeof b.type === "string" && PRIVATE_BLOCK_TYPES.has(b.type)),
+      );
+
+      const textParts: string[] = [];
+      const toolUses: Record<string, unknown>[] = [];
+      const toolResults: Record<string, unknown>[] = [];
+      const otherBlocks: unknown[] = [];
+
+      for (const block of cleaned) {
+        if (!isPlainRecord(block)) {
+          otherBlocks.push(block);
+          continue;
+        }
+        if (block.type === "text" && typeof block.text === "string") {
+          if (block.text.length > 0) {
+            textParts.push(block.text);
+          }
+        } else if (block.type === "tool_use") {
+          toolUses.push(block);
+        } else if (block.type === "tool_result") {
+          toolResults.push(block);
+        } else {
+          otherBlocks.push(block);
+        }
+      }
+
+      if (toolResults.length > 0) {
+        if (textParts.length > 0 || otherBlocks.length > 0) {
+          formatted.push({
+            role,
+            content:
+              otherBlocks.length === 0
+                ? textParts.join("\n")
+                : [
+                    ...textParts.map((t) => ({ type: "text", text: t })),
+                    ...otherBlocks,
+                  ],
+          });
+        }
+        for (const tr of toolResults) {
+          const toolCallId =
+            typeof tr.tool_use_id === "string" && tr.tool_use_id
+              ? tr.tool_use_id
+              : typeof tr.id === "string"
+                ? tr.id
+                : "";
+          formatted.push({
+            role: "tool",
+            tool_call_id: toolCallId,
+            content: serializeToolContentToString(tr.content),
+          });
+        }
+        continue;
+      }
+
+      const combinedToolCalls = [...existingToolCalls];
+      const existingIds = new Set(
+        combinedToolCalls
+          .filter((tc): tc is Record<string, unknown> => isPlainRecord(tc) && typeof tc.id === "string")
+          .map((tc) => String(tc.id)),
+      );
+      for (let i = 0; i < toolUses.length; i += 1) {
+        const converted = convertAnthropicToolUseToOpenAi(toolUses[i]!, i);
+        if (!existingIds.has(String(converted.id))) {
+          combinedToolCalls.push(converted);
+        }
+      }
+
+      if (combinedToolCalls.length > 0) {
+        const entry: Record<string, unknown> = {
+          role: role === "user" ? "assistant" : role,
+          content:
+            otherBlocks.length > 0
+              ? [
+                  ...textParts.map((t) => ({ type: "text", text: t })),
+                  ...otherBlocks,
+                ]
+              : textParts.length > 0
+                ? textParts.join("\n")
+                : null,
+          tool_calls: combinedToolCalls,
+        };
+        formatted.push(entry);
+        continue;
+      }
+
+      if (textParts.length === 0 && otherBlocks.length === 0) {
+        if (typeof msg.text === "string" && msg.text.length > 0) {
+          formatted.push({ role, content: msg.text });
+        }
+        // Skip messages whose only content was stripped private thinking blocks (avoid content: []).
+        continue;
+      }
+
+      formatted.push({
+        role,
+        content:
+          otherBlocks.length === 0
+            ? textParts.join("\n")
+            : [
+                ...textParts.map((t) => ({ type: "text", text: t })),
+                ...otherBlocks,
+              ],
+      });
+      continue;
+    }
+
+    const rawText = typeof msg.content === "string" ? msg.content : extractMessageText(msg);
+    if (role === "tool" || role === "tool_output") {
+      const entry: Record<string, unknown> = {
+        role: "tool",
+        content: rawText,
+      };
+      if ("tool_call_id" in msg && msg.tool_call_id !== undefined) {
+        entry.tool_call_id = msg.tool_call_id;
+      }
+      formatted.push(entry);
+      continue;
+    }
+
+    if (existingToolCalls.length > 0) {
+      formatted.push({
+        role,
+        content: rawText.length > 0 ? rawText : null,
+        tool_calls: existingToolCalls,
+      });
+      continue;
+    }
+
+    formatted.push({
       role,
-      content: normalizeOpenAiMessageContent(msg),
-    };
-    if ("tool_calls" in msg && msg.tool_calls !== undefined) {
-      entry.tool_calls = msg.tool_calls;
-    }
-    if ("tool_call_id" in msg && msg.tool_call_id !== undefined) {
-      entry.tool_call_id = msg.tool_call_id;
-    }
-    formatted.push(entry);
+      content: rawText,
+    });
   }
+
   return formatted;
 }
 

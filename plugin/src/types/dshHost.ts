@@ -253,10 +253,24 @@ export interface DshToolsService {
   register(tool: DshToolDefinition): () => void;
 }
 
+/** Return value of a DSH slash-command `handler`. */
+export interface DshCommandResult {
+  kind: "success" | "error" | "info" | (string & {});
+  text: string;
+}
+
+/** Invocation context delivered to a DSH slash-command `handler`. */
+export interface DshCommandContext {
+  agent: DshAgent;
+  rawInput: string;
+}
+
 /** Command definition accepted by `ctx.commands.register()`. */
 export interface DshCommandDefinition {
   name: string;
   description?: string;
+  input?: { hint?: string };
+  handler?: (ctx: DshCommandContext) => DshCommandResult | Promise<DshCommandResult>;
   execute?: (...args: unknown[]) => unknown;
   [key: string]: unknown;
 }

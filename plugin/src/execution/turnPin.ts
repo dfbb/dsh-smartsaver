@@ -133,6 +133,22 @@ export class TurnPinStore {
     return found ? clonePinRecord(found) : undefined;
   }
 
+  /** Return defensive clones of all persisted pins for `sessionId` in insertion order. */
+  getSessionPins(sessionId: string): TurnPinRecord[] {
+    const order = this.turnOrderBySession.get(sessionId);
+    if (!order || order.length === 0) {
+      return [];
+    }
+    const out: TurnPinRecord[] = [];
+    for (const tid of order) {
+      const pin = this.getPin(sessionId, tid);
+      if (pin) {
+        out.push(pin);
+      }
+    }
+    return out;
+  }
+
   /** Return a defensive clone of the latest active pinned turn for `sessionId`, if any. */
   getActiveTurnPin(sessionId: string): TurnPinRecord | undefined {
     const order = this.turnOrderBySession.get(sessionId);

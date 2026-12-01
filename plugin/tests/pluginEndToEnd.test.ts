@@ -1,7 +1,8 @@
-import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import type { ExecutionModelSpec, LoadedPluginConfig } from "../src/config/configLoader.js";
 import {
   buildProviderPayload,
@@ -23,6 +24,7 @@ import {
 } from "../src/index.js";
 import type {
   DshAgent,
+  DshCommandDefinition,
   DshHostContext,
   DshHostEventMap,
   DshLlmCallConfig,
@@ -37,6 +39,22 @@ const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(THIS_DIR, "..");
 const REPO_ROOT = resolve(PLUGIN_ROOT, "..");
 const SCHEMA_PATH = resolve(REPO_ROOT, "data/schemas/control_plane_v1.schema.json");
+const tempDirs: string[] = [];
+
+function createTempPinPersistPath(): string {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-smartsaver-e2e-"));
+  tempDirs.push(dir);
+  return join(dir, "turn-pins.json");
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
 
 const deepseekSpec: ExecutionModelSpec = {
   modelId: "deepseek-flash",
@@ -125,6 +143,7 @@ const sampleMsgs: ConversationMessage[] = [
 
 interface MockHostHarness {
   ctx: DshHostContext;
+  commands: Map<string, DshCommandDefinition>;
   emitPreStep: (
     payload: Parameters<DshHostEventMap["agent/pre-step"]>[0],
   ) => Promise<DshPreStepDecision>;
@@ -147,6 +166,7 @@ function createMockHostHarness(): MockHostHarness {
   const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>();
   const agentsMap = new Map<string, DshAgent>();
   const toolsMap = new Map<string, DshToolDefinition>();
+  const commandsMap = new Map<string, DshCommandDefinition>();
 
   const ctx: DshHostContext = {
     llm: {
@@ -173,7 +193,10 @@ function createMockHostHarness(): MockHostHarness {
       },
     },
     commands: {
-      register: () => () => undefined,
+      register: (def) => {
+        commandsMap.set(def.name, def);
+        return () => commandsMap.delete(def.name);
+      },
     },
     agents: {
       get: (sessionId) => agentsMap.get(sessionId),
@@ -231,6 +254,7 @@ function createMockHostHarness(): MockHostHarness {
 
   return {
     ctx,
+    commands: commandsMap,
     emitPreStep: (payload) => {
       agentsMap.set(payload.agent.session.id, payload.agent);
       return runWaterfall<DshPreStepDecision>("agent/pre-step", payload, async () => ({
@@ -1204,5 +1228,361 @@ describe("Adaptive Router Plugin End-to-End (DSH Host Lifecycle & Standalone)", 
     await new Promise((r) => setTimeout(r, 20));
     expect(telemetrySent[1]?.cache_break_count).toBe(0);
     expect(telemetrySent[2]?.route_source).toBe("plugin_fail_closed");
+  });
+
+  it("translates OpenAI tool_calls/role:tool <-> Anthropic tool_use/tool_result cleanly without empty content blocks", () => {
+    const tools: DshToolDefinition[] = [{ name: "run_shell", approvalRequired: true }];
+
+    // OpenAI -> Anthropic: assistant tool_calls + consecutive role:"tool" messages
+    const openAiHistory: ConversationMessage[] = [
+      { role: "user", content: "Inspect directory" },
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          { id: "call-1", type: "function", function: { name: "run_shell", arguments: '{"cmd":"ls"}' } },
+          { id: "call-2", type: "function", function: { name: "read_file", arguments: '{"path":"a.ts"}' } },
+        ],
+      },
+      { role: "tool", tool_call_id: "call-1", content: "README.md" },
+      { role: "tool", tool_call_id: "call-2", content: "export const x = 1;" },
+    ];
+
+    const toAnthropic = buildProviderPayload(claudeOpusMaxSpec, openAiHistory, tools);
+    const anthMsgs = toAnthropic.body.messages as Array<{
+      role: string;
+      content: Array<Record<string, unknown>>;
+    }>;
+    expect(anthMsgs).toHaveLength(3);
+    expect(anthMsgs[1]?.role).toBe("assistant");
+    expect(anthMsgs[1]?.content).toEqual([
+      { type: "tool_use", id: "call-1", name: "run_shell", input: { cmd: "ls" } },
+      { type: "tool_use", id: "call-2", name: "read_file", input: { path: "a.ts" } },
+    ]);
+    // Consecutive tool_result blocks merged into a single Anthropic user message
+    expect(anthMsgs[2]?.role).toBe("user");
+    expect(anthMsgs[2]?.content).toEqual([
+      { type: "tool_result", tool_use_id: "call-1", content: "README.md" },
+      { type: "tool_result", tool_use_id: "call-2", content: "export const x = 1;" },
+    ]);
+
+    // Anthropic -> OpenAI: thinking-only message omitted (no content: []), tool_use -> tool_calls, tool_result -> role:"tool"
+    const anthropicHistory: ConversationMessage[] = [
+      { role: "user", content: [{ type: "text", text: "Check file" }] },
+      {
+        role: "assistant",
+        content: [{ type: "thinking", thinking: "hidden-only", signature: "sig-0" }],
+      },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "plan", signature: "sig-1" },
+          { type: "tool_use", id: "tu-9", name: "read_file", input: { path: "index.ts" } },
+        ],
+      },
+      {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "tu-9", content: "const ok = true;" }],
+      },
+    ];
+
+    const toOpenAi = buildProviderPayload(deepseekSpec, anthropicHistory, tools);
+    const oaiMsgs = toOpenAi.body.messages as Array<Record<string, unknown>>;
+    expect(oaiMsgs).toHaveLength(3);
+    expect(oaiMsgs.some((m) => Array.isArray(m.content) && m.content.length === 0)).toBe(false);
+    expect(oaiMsgs[1]).toEqual({
+      role: "assistant",
+      content: null,
+      tool_calls: [
+        { id: "tu-9", type: "function", function: { name: "read_file", arguments: '{"path":"index.ts"}' } },
+      ],
+    });
+    expect(oaiMsgs[2]).toEqual({
+      role: "tool",
+      tool_call_id: "tu-9",
+      content: "const ok = true;",
+    });
+  });
+
+  it("recovers turnSeq across persistTurnPinsPath restarts without colliding on new turns and cleans up finished pins", async () => {
+    const persistPath = createTempPinPersistPath();
+    let routeCalls = 0;
+    const mockFetch = (async (url: string | URL | Request) => {
+      const target = typeof url === "string" ? url : url.toString();
+      if (target.endsWith("/v1/route")) {
+        routeCalls += 1;
+        return new Response(
+          JSON.stringify({
+            trace_id: `rt-persist-${routeCalls}`,
+            session_id: "sess-persist",
+            route_source: "sidecar_routed",
+            selected_model: routeCalls === 1 ? "deepseek-flash" : "gpt-6.2-sol",
+            thinking: null,
+            fallback_chain: [{ model_id: "claude-opus-5-5", thinking: "max" }],
+            policy_version: `v${routeCalls}`,
+            bucket: "stable",
+            rollout_id: "r1",
+            decision_reason: "ok",
+            clef_called: true,
+            clef_probs: {},
+            classifier_cost_usd: 0.0001,
+            clef_latency_ms: 40,
+            local_latency_ms: 1,
+            cache_suppressed_downgrade: false,
+            cache_break: false,
+            expected_cost_usd: 0.001,
+            selected_expected_loss: 0.002,
+          }),
+          { status: 200 },
+        );
+      }
+      if (target.endsWith("/v1/telemetry")) {
+        return new Response(JSON.stringify({ status: "accepted", event_id: 1, trace_id: "ok" }), {
+          status: 202,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const { agent } = makeAgent("sess-persist");
+
+    // Instance 1 starts Turn 1 (without payload.turn) and crashes before onTurnStopping.
+    const plugin1 = createAdaptiveRouterPlugin({
+      config: sampleConfig,
+      persistTurnPinsPath: persistPath,
+      sidecarUrl: "http://127.0.0.1:18790",
+      fetchImpl: mockFetch,
+    });
+    const host1 = createMockHostHarness();
+    plugin1.apply(host1.ctx);
+    await host1.emitPreStep({
+      agent,
+      messages: [{ role: "user", visible: true, content: [{ type: "text", text: "Turn 1" }] }],
+      step: 1,
+    });
+    expect(routeCalls).toBe(1);
+    expect(plugin1.turnPinStore.getPin("sess-persist", "turn-1")?.modelId).toBe("deepseek-flash");
+
+    // Instance 2 restarts and resumes the interrupted Turn 1 tool-loop (step: 2) -> must reuse turn-1 pin!
+    const plugin2 = createAdaptiveRouterPlugin({
+      config: sampleConfig,
+      persistTurnPinsPath: persistPath,
+      sidecarUrl: "http://127.0.0.1:18790",
+      fetchImpl: mockFetch,
+    });
+    const host2 = createMockHostHarness();
+    plugin2.apply(host2.ctx);
+    await host2.emitPreStep({
+      agent,
+      messages: [{ role: "user", visible: true, content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] }],
+      step: 2,
+    });
+    expect(routeCalls).toBe(1);
+    const resumedReq = await host2.emitRequest(agent, { provider: "claude", model: "claude-opus-5-5" });
+    expect(resumedReq.model).toBe("deepseek-flash");
+
+    // Instance 3 restarts while turn-1 pin is still on disk and begins a NEW user turn (payload.turn omitted) -> must assign turn-2 and NOT collide!
+    const plugin3 = createAdaptiveRouterPlugin({
+      config: sampleConfig,
+      persistTurnPinsPath: persistPath,
+      sidecarUrl: "http://127.0.0.1:18790",
+      fetchImpl: mockFetch,
+    });
+    const host3 = createMockHostHarness();
+    plugin3.apply(host3.ctx);
+    await host3.emitPreStep({
+      agent,
+      messages: [{ role: "user", visible: true, content: [{ type: "text", text: "Fresh turn after restart" }] }],
+      step: 1,
+    });
+    expect(routeCalls).toBe(2);
+    expect(plugin3.turnPinStore.getPin("sess-persist", "turn-2")?.modelId).toBe("gpt-6.2-sol");
+    const newTurnReq = await host3.emitRequest(agent, { provider: "deepseek", model: "deepseek-flash" });
+    expect(newTurnReq.model).toBe("gpt-6.2-sol");
+
+    // Completing turn-2 clears its persisted pin.
+    host3.emitSessionEvent(agent.session, {
+      type: "assistant/message",
+      data: {
+        message: {
+          role: "assistant",
+          source: { kind: "assistant", provider: "gpt", model: "gpt-6.2-sol" },
+          content: [{ type: "text", text: "Done" }],
+        },
+        usage: { inputTokens: 50, outputTokens: 10 },
+      },
+    });
+    await host3.emitTurnStopping(agent);
+    expect(plugin3.turnPinStore.getPin("sess-persist", "turn-2")).toBeUndefined();
+  });
+
+  it("registers real DSH /route-force command handler, resolves anthropic thinking, preserves multi-variant usage attribution, and clamps/resets maxTokens across models", async () => {
+    let routeCalls = 0;
+    const routeRequests: Array<Record<string, unknown>> = [];
+    const telemetrySent: Array<Record<string, unknown>> = [];
+
+    const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const target = typeof url === "string" ? url : url.toString();
+      if (target.endsWith("/v1/route")) {
+        routeCalls += 1;
+        routeRequests.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        // Turn 1 returns multi-variant chain [claude-opus-5-5:none, claude-opus-5-5:max]
+        return new Response(
+          JSON.stringify({
+            trace_id: `rt-mv-${routeCalls}`,
+            session_id: "sess-cmd",
+            route_source: "sidecar_routed",
+            selected_model: routeCalls === 1 ? "claude-opus-5-5" : "deepseek-flash",
+            thinking: routeCalls === 1 ? "none" : null,
+            fallback_chain:
+              routeCalls === 1 ? [{ model_id: "claude-opus-5-5", thinking: "max" }] : [],
+            policy_version: "v1",
+            bucket: "stable",
+            rollout_id: "r1",
+            decision_reason: "test",
+            clef_called: true,
+            clef_probs: {},
+            classifier_cost_usd: 0.0001,
+            clef_latency_ms: 20,
+            local_latency_ms: 1,
+            cache_suppressed_downgrade: false,
+            cache_break: false,
+            expected_cost_usd: 0.01,
+            selected_expected_loss: 0.01,
+          }),
+          { status: 200 },
+        );
+      }
+      if (target.endsWith("/v1/telemetry")) {
+        telemetrySent.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return new Response(JSON.stringify({ status: "accepted", event_id: telemetrySent.length, trace_id: "ok" }), {
+          status: 202,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const plugin = createAdaptiveRouterPlugin({
+      config: sampleConfig,
+      sidecarUrl: "http://127.0.0.1:18790",
+      fetchImpl: mockFetch,
+    });
+    const host = createMockHostHarness();
+    plugin.apply(host.ctx);
+
+    const routeForce = host.commands.get("route-force");
+    expect(routeForce).toBeDefined();
+    expect(typeof routeForce?.handler).toBe("function");
+
+    const { agent } = makeAgent("sess-cmd");
+
+    // 1. Multi-variant escalation: [claude-opus-5-5:none -> claude-opus-5-5:max] must attribute usage & cacheStickyThinking="max"
+    await host.emitPreStep({
+      agent,
+      messages: [{ role: "user", visible: true, content: [{ type: "text", text: "Multi-variant" }] }],
+      turn: 1,
+      step: 1,
+    });
+    const errRes = await host.emitRequestError({
+      agent,
+      provider: "claude",
+      model: "claude-opus-5-5",
+      failure: { code: "rate_limit", status: 429, message: "429" },
+    });
+    expect(errRes.kind).toBe("retry");
+    // Also verify inherited deepseek-flash maxTokens (393216) is cleared on claude-opus-5-5
+    const reqEscalated = await host.emitRequest(agent, {
+      provider: "deepseek",
+      model: "deepseek-flash",
+      maxTokens: 393216,
+    });
+    expect(reqEscalated.model).toBe("claude-opus-5-5");
+    expect(reqEscalated.thinking).toEqual({ type: "enabled", budget_tokens: 1024 });
+    expect(reqEscalated.maxTokens).toBeUndefined();
+
+    host.emitSessionEvent(agent.session, {
+      type: "assistant/message",
+      data: {
+        message: {
+          role: "assistant",
+          source: { kind: "assistant", provider: "claude", model: "claude-opus-5-5" },
+          content: [{ type: "text", text: "Escalated variant answer" }],
+        },
+        usage: { inputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 1000, outputTokens: 40 },
+      },
+    });
+    await host.emitTurnStopping(agent);
+
+    // 2. Next routed turn (deepseek-flash) must observe cache_sticky_thinking === "max" AND update maxTokens from claude 8192 -> deepseek 393216
+    await host.emitPreStep({
+      agent,
+      messages: [{ role: "user", visible: true, content: [{ type: "text", text: "Switch to deepseek" }] }],
+      turn: 2,
+      step: 1,
+    });
+    expect(routeRequests[1]?.cache_sticky_thinking).toBe("max");
+    const reqDsFromClaude = await host.emitRequest(agent, {
+      provider: "claude",
+      model: "claude-opus-5-5",
+      maxTokens: 8192,
+    });
+    expect(reqDsFromClaude.model).toBe("deepseek-flash");
+    expect(reqDsFromClaude.maxTokens).toBe(393216);
+
+    // Same-model oversized maxTokens (500000) clamps down to 393216
+    const reqDsClamped = await host.emitRequest(agent, {
+      provider: "deepseek",
+      model: "deepseek-flash",
+      maxTokens: 500000,
+    });
+    expect(reqDsClamped.maxTokens).toBe(393216);
+
+    // Inherited large maxTokens without incoming.model also cleared when target lacks spec.maxOutputTokens
+    await host.emitTurnStopping(agent);
+
+    // 3. Test real DSH /route-force handler({ agent, rawInput })
+    const badMode = await routeForce!.handler!({ agent, rawInput: "deepseek-flash:max" });
+    expect(badMode.kind).toBe("error");
+    const unknownModel = await routeForce!.handler!({ agent, rawInput: "missing-model" });
+    expect(unknownModel.kind).toBe("error");
+
+    const claudeDefault = await routeForce!.handler!({ agent, rawInput: "claude-opus-5-5" });
+    expect(claudeDefault.kind).toBe("success");
+    expect(plugin.getManualOverride("sess-cmd")).toEqual({
+      modelId: "claude-opus-5-5",
+      thinking: "none",
+    });
+
+    const claudeMax = await routeForce!.handler!({ agent, rawInput: "claude/claude-opus-5-5:max" });
+    expect(claudeMax.kind).toBe("success");
+    expect(plugin.getManualOverride("sess-cmd")).toEqual({
+      modelId: "claude-opus-5-5",
+      thinking: "max",
+    });
+
+    const callsBeforeOverride = routeCalls;
+    await host.emitPreStep({
+      agent,
+      messages: [{ role: "user", visible: true, content: [{ type: "text", text: "Forced turn" }] }],
+      turn: 3,
+      step: 1,
+    });
+    expect(routeCalls).toBe(callsBeforeOverride);
+    const reqForced = await host.emitRequest(agent, {
+      provider: "deepseek",
+      model: "deepseek-flash",
+      maxTokens: 393216,
+    });
+    expect(reqForced.model).toBe("claude-opus-5-5");
+    expect(reqForced.thinking).toEqual({ type: "enabled", budget_tokens: 1024 });
+    expect(reqForced.maxTokens).toBeUndefined();
+    await host.emitTurnStopping(agent);
+
+    const cleared = await routeForce!.handler!({ agent, rawInput: "auto" });
+    expect(cleared.kind).toBe("success");
+    expect(plugin.getManualOverride("sess-cmd")).toBeUndefined();
+
+    await plugin.flushTelemetry();
+    expect(telemetrySent[0]?.thinking).toBe("max");
   });
 });

@@ -79,7 +79,9 @@ import {
 import type {
   DshAgent,
   DshAgentRequestPayload,
+  DshCommandContext,
   DshCommandDefinition,
+  DshCommandResult,
   DshContentBlock,
   DshHostContext,
   DshHostEventMap,
@@ -150,7 +152,9 @@ export type {
   DecisionModelSpec,
   DshAgent,
   DshAgentRequestPayload,
+  DshCommandContext,
   DshCommandDefinition,
+  DshCommandResult,
   DshContentBlock,
   DshHostContext,
   DshHostEventMap,
@@ -472,7 +476,113 @@ function resolveSpecByKey(
     (m) => m.modelId === modelId && m.thinking === thinking,
   );
   if (exact) return exact;
+  if (thinking === null) {
+    const anthropicDefault = config.executionModels.find(
+      (m) => m.modelId === modelId && m.thinking === "none",
+    );
+    if (anthropicDefault) return anthropicDefault;
+  }
   return config.executionModels.find((m) => m.modelId === modelId);
+}
+
+function normalizeOverrideSpec(
+  config: LoadedPluginConfig,
+  spec: PinnedModelSpec,
+): PinnedModelSpec {
+  const trimmedId = spec.modelId.trim();
+  const matches = config.executionModels.filter((m) => m.modelId === trimmedId);
+  if (matches.length === 0) {
+    return { modelId: trimmedId, thinking: spec.thinking };
+  }
+  if (matches.some((m) => m.thinking === spec.thinking)) {
+    return { modelId: trimmedId, thinking: spec.thinking };
+  }
+  const defaultSpec = matches.find((m) => m.thinking === "none") ?? matches[0]!;
+  return { modelId: defaultSpec.modelId, thinking: defaultSpec.thinking };
+}
+
+function parseRouteForceCommandInput(
+  rawInput: string,
+  config: LoadedPluginConfig,
+):
+  | { action: "clear" }
+  | { action: "set"; spec: PinnedModelSpec }
+  | { action: "error"; message: string } {
+  const raw = rawInput.trim();
+  if (!raw || raw.toLowerCase() === "auto") {
+    return { action: "clear" };
+  }
+
+  let targetPart = raw;
+  const slashIdx = raw.indexOf("/");
+  if (slashIdx !== -1) {
+    const providerPart = raw.slice(0, slashIdx).trim();
+    const afterSlash = raw.slice(slashIdx + 1).trim();
+    if (!providerPart || !afterSlash) {
+      return {
+        action: "error",
+        message: "Usage: /route-force <auto|model|model:thinking|provider/model>",
+      };
+    }
+    targetPart = afterSlash;
+  }
+
+  let modelId = targetPart;
+  let explicitThinking: ThinkingMode | null | undefined;
+  const colonIdx = targetPart.lastIndexOf(":");
+  if (colonIdx !== -1) {
+    const candidateMode = targetPart.slice(colonIdx + 1).trim().toLowerCase();
+    const candidateModel = targetPart.slice(0, colonIdx).trim();
+    if (!candidateModel) {
+      return {
+        action: "error",
+        message: "Usage: /route-force <auto|model|model:thinking|provider/model>",
+      };
+    }
+    if (candidateMode === "none" || candidateMode === "max") {
+      modelId = candidateModel;
+      explicitThinking = candidateMode;
+    } else if (candidateMode === "null") {
+      modelId = candidateModel;
+      explicitThinking = null;
+    } else {
+      return {
+        action: "error",
+        message: `Unsupported thinking mode '${candidateMode}'. Expected 'none' or 'max'.`,
+      };
+    }
+  }
+
+  const matches = config.executionModels.filter((m) => m.modelId === modelId);
+  if (matches.length === 0) {
+    return {
+      action: "error",
+      message: `Unknown execution model '${modelId}'.`,
+    };
+  }
+
+  if (explicitThinking !== undefined) {
+    const matched = matches.find((m) => m.thinking === explicitThinking);
+    if (!matched) {
+      return {
+        action: "error",
+        message: `Unsupported thinking mode '${String(explicitThinking)}' for '${modelId}'.`,
+      };
+    }
+    return {
+      action: "set",
+      spec: { modelId: matched.modelId, thinking: matched.thinking },
+    };
+  }
+
+  const defaultMatch =
+    matches[0]?.llmType === "anthropic_message"
+      ? (matches.find((m) => m.thinking === "none") ?? matches[0]!)
+      : matches[0]!;
+  return {
+    action: "set",
+    spec: { modelId: defaultMatch.modelId, thinking: defaultMatch.thinking },
+  };
 }
 
 function buildOrderedExecutionChain(
@@ -535,6 +645,39 @@ function sanitizeCallMessages(
   ) as unknown as readonly DshMessage[];
 }
 
+const DEFAULT_UNSPECIFIED_MAX_TOKENS_CEILING = 32_768;
+
+function applyTargetMaxTokens(
+  wire: DshLlmCallConfig,
+  incoming: DshLlmCallConfig,
+  spec: ExecutionModelSpec,
+  thinkingBudgetTokens: number,
+): void {
+  const switchedModel =
+    incoming.model !== undefined && incoming.model !== spec.modelId;
+
+  if (spec.maxOutputTokens !== undefined) {
+    if (incoming.maxTokens === undefined || switchedModel) {
+      wire.maxTokens = spec.maxOutputTokens;
+    } else {
+      wire.maxTokens = Math.min(incoming.maxTokens, spec.maxOutputTokens);
+    }
+    return;
+  }
+
+  if (wire.maxTokens !== undefined) {
+    if (switchedModel || wire.maxTokens > DEFAULT_UNSPECIFIED_MAX_TOKENS_CEILING) {
+      delete wire.maxTokens;
+    } else if (
+      spec.llmType === "anthropic_message" &&
+      spec.thinking === "max" &&
+      wire.maxTokens <= thinkingBudgetTokens
+    ) {
+      wire.maxTokens = thinkingBudgetTokens + 1024;
+    }
+  }
+}
+
 function makeWireConfigForSpec(
   incoming: DshLlmCallConfig,
   spec: ExecutionModelSpec,
@@ -559,6 +702,8 @@ function makeWireConfigForSpec(
     );
   }
 
+  applyTargetMaxTokens(wire, incoming, spec, thinkingBudgetTokens);
+
   if (spec.llmType === "anthropic_message") {
     const thinkingParam = buildAnthropicThinkingParam(spec.thinking, thinkingBudgetTokens);
     if (thinkingParam !== undefined) {
@@ -568,9 +713,6 @@ function makeWireConfigForSpec(
   } else {
     delete wire.thinking;
     delete wire.reasoningEffort;
-    if (spec.maxOutputTokens !== undefined && wire.maxTokens === undefined) {
-      wire.maxTokens = spec.maxOutputTokens;
-    }
   }
 
   return wire;
@@ -620,8 +762,18 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
   const ensureSession = (sessionId: string): SessionRuntimeState => {
     let st = sessions.get(sessionId);
     if (!st) {
+      let maxTurnSeq = 0;
+      for (const pin of turnPinStore.getSessionPins(sessionId)) {
+        const match = /^turn-(\d+)$/.exec(pin.turnId);
+        if (match) {
+          const parsedSeq = Number(match[1]);
+          if (Number.isSafeInteger(parsedSeq) && parsedSeq > maxTurnSeq) {
+            maxTurnSeq = parsedSeq;
+          }
+        }
+      }
       st = {
-        turnSeq: 0,
+        turnSeq: maxTurnSeq,
         lastCompletedSpec: null,
         lastActivityAtMs: null,
         lastPrefixTokens: 0,
@@ -894,12 +1046,14 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
   ): ExecutionModelSpec => {
     const st = ensureSession(sessionId);
     const activeTurn = st.activeTurn;
-    const hintedThinking =
-      activeTurn?.activeChain[activeTurn.attemptIndex]?.thinking ?? null;
+    const currentAttemptSpec = activeTurn?.activeChain[activeTurn.attemptIndex];
+    const hintedThinking = currentAttemptSpec?.thinking ?? null;
     const actualSpec =
-      activeTurn?.activeChain.find((s) => s.modelId === modelId) ??
-      resolveSpecByKey(config, modelId, hintedThinking) ??
-      config.strongAnchor;
+      currentAttemptSpec && currentAttemptSpec.modelId === modelId
+        ? currentAttemptSpec
+        : activeTurn?.activeChain.find((s) => s.modelId === modelId) ??
+          resolveSpecByKey(config, modelId, hintedThinking) ??
+          config.strongAnchor;
 
     const prevSpec = st.lastCompletedSpec;
     const uncachedIn = Math.max(0, usage?.inputTokens ?? 0);
@@ -997,6 +1151,7 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
       toolErrorCount: activeTurn.toolErrorCount,
       createdAt: nowFn() / 1000,
     });
+    turnPinStore.clearTurn(sessionId, activeTurn.turnId);
   };
 
   const hooks: DshPluginHooks = {
@@ -1274,19 +1429,44 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
       }),
     );
 
+    const handleRouteForce = (sessionId: string, rawInput: string): DshCommandResult => {
+      const parsed = parseRouteForceCommandInput(rawInput, config);
+      if (parsed.action === "clear") {
+        ensureSession(sessionId).manualOverride = undefined;
+        return {
+          kind: "success",
+          text: "dsh-smartsaver: manual override cleared (auto routing active)",
+        };
+      }
+      if (parsed.action === "error") {
+        return { kind: "error", text: parsed.message };
+      }
+      ensureSession(sessionId).manualOverride = parsed.spec;
+      const suffix = parsed.spec.thinking ? `:${parsed.spec.thinking}` : "";
+      return {
+        kind: "success",
+        text: `dsh-smartsaver: manual override pinned to ${parsed.spec.modelId}${suffix}`,
+      };
+    };
+
     const routeForceCmd: DshCommandDefinition = {
       name: "route-force",
-      description: "Pin or clear a manual model override for the current session.",
+      description:
+        "Pin or clear a manual model override: /route-force <auto|model|model:thinking|provider/model>",
+      input: { hint: "auto | model | model:thinking | provider/model" },
+      handler: ({ agent, rawInput }: DshCommandContext): DshCommandResult => {
+        return handleRouteForce(agent.session.id, rawInput);
+      },
       execute: (sessionIdArg?: unknown, modelIdArg?: unknown, thinkingArg?: unknown) => {
         const sid = typeof sessionIdArg === "string" ? sessionIdArg.trim() : "";
-        if (!sid) return;
-        if (typeof modelIdArg !== "string" || !modelIdArg.trim() || modelIdArg === "auto") {
-          ensureSession(sid).manualOverride = undefined;
-          return;
+        if (!sid) return { kind: "error", text: "Missing sessionId" };
+        const modelRaw = typeof modelIdArg === "string" ? modelIdArg.trim() : "";
+        if (!modelRaw || modelRaw.toLowerCase() === "auto") {
+          return handleRouteForce(sid, "auto");
         }
-        const thinking: ThinkingMode | null =
-          thinkingArg === "max" || thinkingArg === "none" ? thinkingArg : null;
-        ensureSession(sid).manualOverride = { modelId: modelIdArg.trim(), thinking };
+        const thinkingRaw =
+          thinkingArg === "max" || thinkingArg === "none" ? `:${thinkingArg}` : "";
+        return handleRouteForce(sid, `${modelRaw}${thinkingRaw}`);
       },
     };
     disposers.push(ctx.commands.register(routeForceCmd));
@@ -1310,10 +1490,7 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
     stripThinkingOnAnthropicDisable,
     apply: applyToHost,
     setManualOverride(sessionId: string, spec: PinnedModelSpec): void {
-      ensureSession(sessionId).manualOverride = {
-        modelId: spec.modelId.trim(),
-        thinking: spec.thinking,
-      };
+      ensureSession(sessionId).manualOverride = normalizeOverrideSpec(config, spec);
     },
     clearManualOverride(sessionId: string): void {
       const st = sessions.get(sessionId);
@@ -1421,6 +1598,7 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
         retryCount: outcome.retryCount,
         createdAt: nowFn() / 1000,
       });
+      turnPinStore.clearTurn(params.sessionId, turnId);
 
       return {
         turnId,
