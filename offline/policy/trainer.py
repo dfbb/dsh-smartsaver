@@ -69,6 +69,7 @@ class CandidateEvaluation(BaseModel):
     cv_cost_per_successful_task: float
     cv_cost_reduction_pct: float
     cv_fallback_count: int
+    feasible_within_safety_margin: bool
     feasible_within_3pp: bool
 
 
@@ -195,6 +196,7 @@ def _extract_feature_matrix(
 def _build_cv_folds(
     piv_pass: pd.DataFrame,
     strong_action_str: str,
+    flash_action_str: str,
     groups: np.ndarray,
     n_folds: int,
     seed: int,
@@ -206,7 +208,12 @@ def _build_cv_folds(
             f"Need at least 2 distinct group_key values for grouped CV, got {len(unique_groups)}"
         )
 
-    candidate_cols = [strong_action_str] + [c for c in piv_pass.columns if c != strong_action_str]
+    candidate_cols = [strong_action_str]
+    if flash_action_str != strong_action_str and flash_action_str in piv_pass.columns:
+        candidate_cols.append(flash_action_str)
+    candidate_cols.extend(
+        c for c in piv_pass.columns if c not in {strong_action_str, flash_action_str}
+    )
     for col in candidate_cols:
         y_raw = piv_pass[col].to_numpy(dtype=np.float64)
         med = float(np.nanmedian(y_raw)) if np.isnan(y_raw).any() else 0.5
@@ -600,6 +607,9 @@ def train_and_select_policy(
     *,
     classifier_cost_usd: float = 0.0002,
     n_folds: int = 5,
+    max_cv_drop_pp: float = 1.0,
+    allowed_families: Sequence[str] = POLICY_FAMILIES,
+    allowed_subsets: Sequence[str] | None = None,
     cache_cfg: CacheControlConfig | None = None,
 ) -> TrainingReport:
     """Train and select among 4 policy families strictly on ``cv_train`` and freeze deterministic bundle."""
@@ -676,10 +686,20 @@ def train_and_select_policy(
     Y_cv = piv_pass[all_actions].to_numpy(dtype=np.float64)
     groups_cv = np.array([str(manifest["task_to_group"][tid]) for tid in cv_task_ids], dtype=object)
 
-    folds = _build_cv_folds(piv_pass, strong_anchor_str, groups_cv, n_folds=n_folds, seed=seed)
+    folds = _build_cv_folds(
+        piv_pass, strong_anchor_str, flash_anchor_str, groups_cv, n_folds=n_folds, seed=seed
+    )
     subsets = _build_candidate_action_subsets(
         all_actions, piv_pass, piv_cost, strong_anchor_str, flash_anchor_str
     )
+    if allowed_subsets is not None:
+        allowed_sub_set = set(allowed_subsets)
+        subsets = {k: v for k, v in subsets.items() if k in allowed_sub_set}
+        if not subsets:
+            raise ValueError(f"No matching subsets in allowed_subsets={list(allowed_subsets)}")
+    active_families = tuple(f for f in allowed_families if f in POLICY_FAMILIES)
+    if not active_families:
+        raise ValueError(f"No valid families in allowed_families={list(allowed_families)}")
 
     cost_span = max(0.1, mean_cost_by_action[strong_anchor_str] - mean_cost_by_action[flash_anchor_str])
     rework_grid = [round(cost_span * mult, 4) for mult in (2.0, 3.5, 5.0, 7.0, 10.0, 14.0)]
@@ -711,10 +731,16 @@ def train_and_select_policy(
     best_per_family: dict[str, CandidateEvaluation] = {}
 
     def _ranking_key(ev: CandidateEvaluation) -> tuple[Any, ...]:
+        if ev.feasible_within_safety_margin:
+            tier = 0
+        elif ev.feasible_within_3pp:
+            tier = 1
+        else:
+            tier = 2
         return (
-            0 if ev.feasible_within_3pp else 1,
+            tier,
             round(ev.cv_cost_per_successful_task, 6)
-            if ev.feasible_within_3pp
+            if tier < 2
             else -round(ev.cv_pass_rate, 6),
             -round(ev.cv_pass_rate, 6),
             _FAMILY_COMPLEXITY_RANK[ev.family],
@@ -724,58 +750,112 @@ def train_and_select_policy(
             ev.rework_cost_usd,
         )
 
-    for family in POLICY_FAMILIES:
-        fam_evals: list[CandidateEvaluation] = []
-        for params in family_configs[family]:
-            oof_scores = np.zeros((len(cv_task_ids), len(all_actions)), dtype=np.float64)
-            for tr_idx, va_idx in folds:
-                payload = _fit_family_model(
-                    family,
-                    X_cv[tr_idx],
-                    Y_cv[tr_idx],
-                    groups_cv[tr_idx],
-                    params,
-                    seed=seed,
-                )
-                oof_scores[va_idx] = predict_policy_scores_matrix(
-                    payload, X_cv[va_idx], query_groups=groups_cv[va_idx]
-                )
+    safety_margin = max(0.0, float(max_cv_drop_pp)) / 100.0
+    subset_indices_map = {
+        subset_name: [all_actions.index(a) for a in subset_actions]
+        for subset_name, subset_actions in subsets.items()
+    }
 
-            for subset_name, subset_actions in subsets.items():
-                for rew in rework_grid:
-                    p_rate, m_cost, cps, fb = _evaluate_oof_subset(
-                        oof_scores,
-                        all_actions,
-                        subset_actions,
-                        piv_pass,
-                        piv_cost,
-                        mean_cost_by_action,
-                        proxy_pen_by_action,
-                        rew,
-                        classifier_cost_usd,
-                    )
-                    dp_pp = (p_rate - strong_cv_pass) * 100.0
-                    cred_pct = (
-                        (1.0 - cps / strong_cv_cps) * 100.0
-                        if strong_cv_cps > 0.0 and np.isfinite(cps)
-                        else 0.0
-                    )
-                    ev = CandidateEvaluation(
+    def _record_subset_evals(
+        *,
+        family: str,
+        params: Mapping[str, Any],
+        subset_name: str,
+        subset_actions: Sequence[str],
+        oof_sub: np.ndarray,
+        fam_evals: list[CandidateEvaluation],
+    ) -> None:
+        for rew in rework_grid:
+            p_rate, m_cost, cps, fb = _evaluate_oof_subset(
+                oof_sub,
+                subset_actions,
+                subset_actions,
+                piv_pass,
+                piv_cost,
+                mean_cost_by_action,
+                proxy_pen_by_action,
+                rew,
+                classifier_cost_usd,
+            )
+            dp_pp = (p_rate - strong_cv_pass) * 100.0
+            cred_pct = (
+                (1.0 - cps / strong_cv_cps) * 100.0
+                if strong_cv_cps > 0.0 and np.isfinite(cps)
+                else 0.0
+            )
+            ev = CandidateEvaluation(
+                family=family,
+                subset_name=subset_name,
+                active_actions=list(subset_actions),
+                hyperparams=dict(params),
+                rework_cost_usd=float(rew),
+                cv_pass_rate=round(p_rate, 6),
+                cv_delta_pass_pp=round(dp_pp, 4),
+                cv_mean_cost_usd=round(m_cost, 6),
+                cv_cost_per_successful_task=round(cps, 6),
+                cv_cost_reduction_pct=round(cred_pct, 4),
+                cv_fallback_count=fb,
+                feasible_within_safety_margin=(p_rate >= strong_cv_pass - safety_margin),
+                feasible_within_3pp=(p_rate >= strong_cv_pass - 0.03),
+            )
+            fam_evals.append(ev)
+            all_evaluations.append(ev)
+
+    for family in active_families:
+        fam_evals: list[CandidateEvaluation] = []
+        is_joint_tree = family in ("sparse_tree_1_2", "shallow_tree_d4")
+        for params in family_configs[family]:
+            if is_joint_tree:
+                # Joint multi-output trees MUST be fit per subset's exact Y_sub columns in CV
+                # so CV tree splits align 100% with the final retrained bundle on Y_winner.
+                for subset_name, subset_actions in subsets.items():
+                    sub_indices = subset_indices_map[subset_name]
+                    Y_sub = Y_cv[:, sub_indices]
+                    oof_sub = np.zeros((len(cv_task_ids), len(subset_actions)), dtype=np.float64)
+                    for tr_idx, va_idx in folds:
+                        payload = _fit_family_model(
+                            family,
+                            X_cv[tr_idx],
+                            Y_sub[tr_idx],
+                            groups_cv[tr_idx],
+                            params,
+                            seed=seed,
+                        )
+                        oof_sub[va_idx] = predict_policy_scores_matrix(
+                            payload, X_cv[va_idx], query_groups=groups_cv[va_idx]
+                        )
+                    _record_subset_evals(
                         family=family,
+                        params=params,
                         subset_name=subset_name,
-                        active_actions=list(subset_actions),
-                        hyperparams=dict(params),
-                        rework_cost_usd=float(rew),
-                        cv_pass_rate=round(p_rate, 6),
-                        cv_delta_pass_pp=round(dp_pp, 4),
-                        cv_mean_cost_usd=round(m_cost, 6),
-                        cv_cost_per_successful_task=round(cps, 6),
-                        cv_cost_reduction_pct=round(cred_pct, 4),
-                        cv_fallback_count=fb,
-                        feasible_within_3pp=(p_rate >= strong_cv_pass - 0.03),
+                        subset_actions=subset_actions,
+                        oof_sub=oof_sub,
+                        fam_evals=fam_evals,
                     )
-                    fam_evals.append(ev)
-                    all_evaluations.append(ev)
+            else:
+                oof_scores = np.zeros((len(cv_task_ids), len(all_actions)), dtype=np.float64)
+                for tr_idx, va_idx in folds:
+                    payload = _fit_family_model(
+                        family,
+                        X_cv[tr_idx],
+                        Y_cv[tr_idx],
+                        groups_cv[tr_idx],
+                        params,
+                        seed=seed,
+                    )
+                    oof_scores[va_idx] = predict_policy_scores_matrix(
+                        payload, X_cv[va_idx], query_groups=groups_cv[va_idx]
+                    )
+                for subset_name, subset_actions in subsets.items():
+                    sub_indices = subset_indices_map[subset_name]
+                    _record_subset_evals(
+                        family=family,
+                        params=params,
+                        subset_name=subset_name,
+                        subset_actions=subset_actions,
+                        oof_sub=oof_scores[:, sub_indices],
+                        fam_evals=fam_evals,
+                    )
 
         best_per_family[family] = min(fam_evals, key=_ranking_key)
 
@@ -859,6 +939,7 @@ def train_and_select_policy(
         "cv_summary": {
             "n_tasks": len(cv_task_ids),
             "n_folds": len(folds),
+            "max_cv_drop_pp": float(max_cv_drop_pp),
             "strong_anchor_cv_pass_rate": round(strong_cv_pass, 6),
             "strong_anchor_cv_cost_per_success": round(strong_cv_cps, 6),
             "winner": winner.model_dump(),
@@ -898,7 +979,7 @@ def train_and_select_policy(
         winner_subset_name=winner.subset_name,
         active_actions=winner_actions,
         critical_question_ids=critical_qids,
-        family_candidates_evaluated=list(POLICY_FAMILIES),
+        family_candidates_evaluated=list(active_families),
         best_per_family=best_per_family,
         strong_anchor_action=strong_anchor_str,
         strong_anchor_cv_pass_rate=round(strong_cv_pass, 6),
@@ -923,6 +1004,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pricing", type=Path, default=Path("data/pricing_table.json"))
     parser.add_argument("--mapping", type=Path, default=Path("data/model_mapping.json"))
     parser.add_argument("--classifier-cost", type=float, default=0.0002)
+    parser.add_argument("--max-cv-drop-pp", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
 
@@ -937,6 +1019,7 @@ def main(argv: list[str] | None = None) -> int:
         out_bundle_dir=args.freeze_bundle,
         seed=args.seed,
         classifier_cost_usd=args.classifier_cost,
+        max_cv_drop_pp=args.max_cv_drop_pp,
     )
     print(report.model_dump_json(indent=2))
     return 0

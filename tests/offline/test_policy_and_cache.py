@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from pathlib import Path
 
+import httpx
 import numpy as np
 import pandas as pd
 import pytest
@@ -19,7 +21,13 @@ from control_plane.policy_engine.cache_cost import (
 from control_plane.policy_engine.engine import PolicyEngine, RouteDecision
 from offline.ingest.pipeline import build_unified_dataset
 from offline.ingest.schema import NormalizedBenchmarkRecord, write_normalized_jsonl
-from offline.policy.baselines import BaselineComparisonReport, evaluate_four_baselines
+from offline.policy.baselines import (
+    BaselineComparisonReport,
+    _heuristic_shift_router_verdict,
+    decide_shift_router_tier,
+    evaluate_four_baselines,
+    parse_shift_router_judge_reply,
+)
 from offline.policy.trainer import TrainingReport, train_and_select_policy
 
 
@@ -294,32 +302,122 @@ def test_warm_cache_downgrade_suppression_and_hysteresis_prevent_thrashing():
         for entry in decision.fallback_chain
     )
 
-    # Even with rebound_prob=0 and an 8% lower single-turn execution loss on flash,
-    # >16K warm-cache downgrade suppression & 15% hysteresis must still hold on strong.
+    # Case A: prefix_tokens > 16000 with rebound_prob=0 and flash exec_loss ~8.0% lower
+    # than warm strong (best_key != sticky_key) -> MUST hit warm_cache_downgrade_suppressed & cache_break=False.
+    # strong warm: (24000*0.5 + 500*5.0 + 1000*20.0)/1e6 + 0.01*0.05 = 0.0345 + 0.0005 = 0.0350
+    # flash cold:  (24500*1.1 + 1000*3.75)/1e6 + 0.001 (friction) + 0.0005 (fail) = 0.03070 + 0.0015 = 0.03220 (-8.0%, abs=0.0028 >= 0.002)
     low_rebound_cfg = CacheControlConfig(
         downgrade_suppress_tokens=16000,
         hysteresis_rel_margin=0.15,
         hysteresis_abs_usd=0.002,
         rebound_prob=0.0,
+        base_switch_friction_usd=0.0005,
     )
-    engine_no_rebound = PolicyEngine.from_mock_scores(
-        {("claude-opus-5-5", "none"): 0.99, ("deepseek-flash", None): 0.985},
+    suppression_pricing = {
+        "claude-opus-5-5": {"in": 5.0, "cached_in": 0.5, "out": 20.0, "cache_write": 6.25},
+        "deepseek-flash": {"in": 1.1, "cached_in": 0.1, "out": 3.75, "cache_write": 1.1},
+    }
+    engine_suppressed = PolicyEngine.from_mock_scores(
+        {("claude-opus-5-5", "none"): 0.99, ("deepseek-flash", None): 0.99},
         cache_cfg=low_rebound_cfg,
-        pricing={
-            "claude-opus-5-5": {"in": 0.5, "cached_in": 0.1, "out": 2.0, "cache_write": 0.625},
-            "deepseek-flash": {"in": 0.15, "cached_in": 0.003, "out": 0.6, "cache_write": 0.15},
-        },
-        rework_cost_usd=0.10,
+        pricing=suppression_pricing,
+        rework_cost_usd=0.05,
     )
-    held_decision = engine_no_rebound.choose(
+    held_decision = engine_suppressed.choose(
         {"q1": {"yes": 0.1, "no": 0.85, "unclear": 0.05}},
         [strong_max, strong, flash],
         state,
         strong_anchor=strong_max,
     )
     assert held_decision.selected_model == "claude-opus-5-5"
+    assert held_decision.decision_reason == "warm_cache_downgrade_suppressed"
     assert held_decision.cache_suppressed_downgrade is True
     assert held_decision.cache_break is False
+
+    # Case B: prefix_tokens <= 16000 (8K) with flash exec_loss ~10.2% lower (<15% rel margin)
+    # -> MUST hit hysteresis_guard_hold & cache_break=False.
+    # strong warm: (8000*0.5 + 500*5.0 + 1000*20.0)/1e6 + 0.0005 = 0.0270
+    # flash cold:  (8500*1.5 + 1000*10.0)/1e6 + 0.001 + 0.0005 = 0.02425 (-10.19%, abs=0.00275 >= 0.002)
+    short_warm_state = CacheState(
+        sticky_model="claude-opus-5-5",
+        sticky_thinking="none",
+        sticky_model_family="claude",
+        sticky_endpoint_family=strong.endpoint_family,
+        prefix_tokens=8000,
+        expected_new_tokens=500,
+        seconds_since_last_turn=30.0,
+    )
+    engine_hyst_rel = PolicyEngine.from_mock_scores(
+        {("claude-opus-5-5", "none"): 0.99, ("deepseek-flash", None): 0.99},
+        cache_cfg=low_rebound_cfg,
+        pricing={
+            "claude-opus-5-5": {"in": 5.0, "cached_in": 0.5, "out": 20.0, "cache_write": 6.25},
+            "deepseek-flash": {"in": 1.5, "cached_in": 0.1, "out": 10.0, "cache_write": 1.5},
+        },
+        rework_cost_usd=0.05,
+    )
+    hyst_rel_dec = engine_hyst_rel.choose(
+        {"q1": {"yes": 0.1, "no": 0.85, "unclear": 0.05}},
+        [strong_max, strong, flash],
+        short_warm_state,
+        strong_anchor=strong_max,
+    )
+    assert hyst_rel_dec.selected_model == "claude-opus-5-5"
+    assert hyst_rel_dec.decision_reason == "hysteresis_guard_hold"
+    assert hyst_rel_dec.cache_suppressed_downgrade is True
+    assert hyst_rel_dec.cache_break is False
+
+    # Case C: rel_savings >= 15% (~18.75%) BUT abs_savings < $0.002 ($0.0015) -> hysteresis_guard_hold.
+    tiny_abs_state = CacheState(
+        sticky_model="claude-opus-5-5",
+        sticky_thinking="none",
+        sticky_model_family="claude",
+        sticky_endpoint_family=strong.endpoint_family,
+        prefix_tokens=1000,
+        expected_new_tokens=500,
+        seconds_since_last_turn=30.0,
+    )
+    engine_hyst_abs = PolicyEngine.from_mock_scores(
+        {("claude-opus-5-5", "none"): 0.99, ("deepseek-flash", None): 0.99},
+        cache_cfg=low_rebound_cfg,
+        pricing={
+            "claude-opus-5-5": {"in": 1.0, "cached_in": 0.5, "out": 6.5, "cache_write": 1.25},
+            "deepseek-flash": {"in": 0.15, "cached_in": 0.003, "out": 4.775, "cache_write": 0.15},
+        },
+        rework_cost_usd=0.05,
+    )
+    hyst_abs_dec = engine_hyst_abs.choose(
+        {"q1": {"yes": 0.1, "no": 0.85, "unclear": 0.05}},
+        [strong_max, strong, flash],
+        tiny_abs_state,
+        strong_anchor=strong_max,
+    )
+    assert hyst_abs_dec.selected_model == "claude-opus-5-5"
+    assert hyst_abs_dec.decision_reason == "hysteresis_guard_hold"
+    assert hyst_abs_dec.cache_suppressed_downgrade is True
+    assert hyst_abs_dec.cache_break is False
+
+    # Case D: >16K warm cache with huge price gap (cost_override=True and passes_hysteresis=True)
+    # -> MUST release downgrade to flash and mark cache_break=True.
+    engine_release = PolicyEngine.from_mock_scores(
+        {("claude-opus-5-5", "none"): 0.99, ("deepseek-flash", None): 0.99},
+        cache_cfg=low_rebound_cfg,
+        pricing={
+            "claude-opus-5-5": {"in": 5.0, "cached_in": 0.5, "out": 20.0, "cache_write": 6.25},
+            "deepseek-flash": {"in": 0.15, "cached_in": 0.003, "out": 0.6, "cache_write": 0.15},
+        },
+        rework_cost_usd=0.05,
+    )
+    release_dec = engine_release.choose(
+        {"q1": {"yes": 0.1, "no": 0.85, "unclear": 0.05}},
+        [strong_max, strong, flash],
+        state,
+        strong_anchor=strong_max,
+    )
+    assert release_dec.selected_model == "deepseek-flash"
+    assert release_dec.decision_reason == "min_expected_loss"
+    assert release_dec.cache_suppressed_downgrade is False
+    assert release_dec.cache_break is True
 
     # Once cache expires (> TTL 300s), downgrade to flash is allowed.
     cold_state = CacheState(
@@ -443,6 +541,41 @@ def test_critical_unclear_fail_closed_and_no_candidates_fallback():
     )
     assert dec_alias.selected_model == "raw_ds"
     assert dec_alias.decision_reason == "min_expected_loss"
+
+
+@pytest.mark.parametrize(
+    "bad_probs",
+    [
+        {"q0": {"yes": 0.1, "no": 0.1, "unclear": float("nan")}, "q1": {"yes": 0.2, "no": 0.7, "unclear": 0.1}, "q2": {"yes": 0.2, "no": 0.7, "unclear": 0.1}},
+        {"q0": {"yes": float("inf"), "no": 0.1, "unclear": 0.1}, "q1": {"yes": 0.2, "no": 0.7, "unclear": 0.1}, "q2": {"yes": 0.2, "no": 0.7, "unclear": 0.1}},
+        {"q0": {"yes": 0.1, "no": 0.8, "unclear": 0.1}, "q1": {"yes": 0.2, "no": float("-inf"), "unclear": 0.1}, "q2": {"yes": 0.2, "no": 0.7, "unclear": 0.1}},
+        {"q0": {"yes": 0.1, "no": 0.8, "unclear": 0.1}, "q1": {"yes": 0.2, "no": 0.7, "unclear": 1.2}, "q2": {"yes": 0.2, "no": 0.7, "unclear": 0.1}},
+        {"q0": {"yes": 0.1, "no": 0.8, "unclear": 0.1}, "q1": {"yes": True, "no": 0.7, "unclear": 0.1}, "q2": {"yes": 0.2, "no": 0.7, "unclear": 0.1}},
+    ],
+)
+def test_non_finite_and_invalid_probs_fail_closed_without_crashing(tmp_path: Path, bad_probs: dict):
+    strong_max, strong_none, sonnet_none, sol, flash = _actions()
+    cold_state = CacheState(prefix_tokens=500, expected_new_tokens=200, seconds_since_last_turn=999.0)
+
+    mock_engine = PolicyEngine.from_mock_scores(
+        {("claude-opus-5-5", "none"): 0.98, ("deepseek-flash", None): 0.97},
+        critical_question_ids=["q0"],
+    )
+    mock_dec = mock_engine.choose(bad_probs, [strong_max, strong_none, flash], cold_state, strong_anchor=strong_max)
+    assert mock_dec.selected_model == strong_max.model_id
+    assert mock_dec.thinking == strong_max.thinking
+    assert mock_dec.decision_reason == "fail_closed_invalid_probs"
+
+    res_pq, feat_pq, mf_path, questions, pricing_path, mapping_path = _build_synthetic_p3_fixtures(tmp_path)
+    bundle_dir = tmp_path / "bundle_nan"
+    train_and_select_policy(res_pq, feat_pq, mf_path, questions, pricing_path, mapping_path, bundle_dir, seed=42)
+    bundle_engine = PolicyEngine.from_bundle(bundle_dir, pricing=_mock_pricing())
+    bundle_dec = bundle_engine.choose(
+        bad_probs, [strong_max, strong_none, sonnet_none, sol, flash], cold_state, strong_anchor=strong_max
+    )
+    assert bundle_dec.selected_model == strong_max.model_id
+    assert bundle_dec.thinking == strong_max.thinking
+    assert bundle_dec.decision_reason == "fail_closed_invalid_probs"
 
 
 def test_trainer_reproduces_frozen_policy_deterministically_and_enforces_cv_train_only(tmp_path: Path):
@@ -575,3 +708,170 @@ def test_baselines_evaluate_four_arms_bootstrap_ci_and_strict_intersection(tmp_p
     md_text = out_md.read_text(encoding="utf-8")
     assert "strict" in md_text.lower() or "intersection" in md_text.lower()
     assert report.shift_router_ref_commit
+
+
+def test_tree_cv_fits_per_subset_targets_and_safety_margin_prefers_safe_cv_model(tmp_path: Path):
+    res_pq, feat_pq, mf_path, questions, pricing_path, mapping_path = _build_synthetic_p3_fixtures(tmp_path)
+
+    # 1. Verify Finding 4: joint tree CV fits strictly on each subset's Y_sub columns (excluding sonnet).
+    r_sub_base = train_and_select_policy(
+        res_pq,
+        feat_pq,
+        mf_path,
+        questions,
+        pricing_path,
+        mapping_path,
+        tmp_path / "b_sub_base",
+        seed=42,
+        max_cv_drop_pp=1.0,
+        allowed_families=("sparse_tree_1_2", "shallow_tree_d4"),
+        allowed_subsets=("core_anchors",),
+    )
+
+    altered_df = pd.read_parquet(res_pq)
+    feat_df = pd.read_parquet(feat_pq).set_index("task_id")
+    sonnet_mask = altered_df["canonical_model_id"] == "claude-sonnet-5-5"
+    for idx in altered_df.index[sonnet_mask]:
+        tid = str(altered_df.at[idx, "task_id"])
+        altered_df.at[idx, "pass_rate"] = 1.0 if float(feat_df.at[tid, "q__q2__yes"]) > 0.5 else 0.0
+    altered_res_pq = tmp_path / "altered_sonnet.parquet"
+    altered_df.to_parquet(altered_res_pq, index=False)
+
+    r_sub_altered = train_and_select_policy(
+        altered_res_pq,
+        feat_pq,
+        mf_path,
+        questions,
+        pricing_path,
+        mapping_path,
+        tmp_path / "b_sub_altered",
+        seed=42,
+        max_cv_drop_pp=1.0,
+        allowed_families=("sparse_tree_1_2", "shallow_tree_d4"),
+        allowed_subsets=("core_anchors",),
+    )
+    assert r_sub_altered.bundle_sha256 == r_sub_base.bundle_sha256
+    assert r_sub_altered.best_per_family == r_sub_base.best_per_family
+    assert r_sub_altered.critical_question_ids == r_sub_base.critical_question_ids
+
+    # 2. Verify Finding 5: full 4-family training enforces max_cv_drop_pp=1.0 safety margin first.
+    r_full = train_and_select_policy(
+        res_pq,
+        feat_pq,
+        mf_path,
+        questions,
+        pricing_path,
+        mapping_path,
+        tmp_path / "b_full",
+        seed=42,
+        max_cv_drop_pp=1.0,
+    )
+    policy_raw = json.loads((tmp_path / "b_full" / "routing_policy.json").read_text(encoding="utf-8"))
+    assert policy_raw["cv_summary"]["max_cv_drop_pp"] == 1.0
+    any_safe = any(ev.feasible_within_safety_margin for ev in r_full.best_per_family.values())
+    if any_safe:
+        assert r_full.best_per_family[r_full.winner_family].feasible_within_safety_margin is True
+        assert r_full.winner_cv_pass_rate >= r_full.strong_anchor_cv_pass_rate - 0.01 - 1e-9
+
+
+def test_shift_router_real_judge_runner_non_tautology_and_usage_cost(tmp_path: Path):
+    # 1. Verify tautology removal: low confidence (< 0.5) holds on fast regardless of tier.
+    assert decide_shift_router_tier({"tier": "smart", "confidence": 0.35, "source": "llm"}, 1.0 / 3.0) is False
+    assert decide_shift_router_tier({"tier": "smart", "confidence": 0.85, "source": "llm"}, 1.0 / 3.0) is True
+    assert decide_shift_router_tier({"tier": "fast", "confidence": 0.80, "source": "llm"}, 1.0 / 3.0) is False
+    assert decide_shift_router_tier({"tier": "smart", "confidence": 0.90, "source": "fallback"}, 1.0 / 3.0) is False
+
+    ambiguous_fb = _heuristic_shift_router_verdict("Update helper module for data processing task")
+    assert ambiguous_fb["confidence"] < 0.5
+    assert decide_shift_router_tier(ambiguous_fb, 1.0 / 3.0) is False
+
+    # 2. Verify reasoning_content + fenced JSON reply parser matching judge.ts
+    parsed = parse_shift_router_judge_reply(
+        '```json\n{"tier": "smart", "confidence": 0.88, "reason": "architecture design", "orchestrate": true}\n```'
+    )
+    assert parsed is not None
+    assert parsed["tier"] == "smart"
+    assert parsed["confidence"] == 0.88
+    assert parsed["orchestrate"] is True
+
+    # 3. Verify live JUDGE_PROMPT HTTP runner + cache + exact usage cost via MockTransport.
+    res_pq, feat_pq, mf_path, questions, pricing_path, mapping_path = _build_synthetic_p3_fixtures(tmp_path)
+    bundle_dir = tmp_path / "bundle_sr"
+    train_and_select_policy(res_pq, feat_pq, mf_path, questions, pricing_path, mapping_path, bundle_dir, seed=42)
+
+    cfg_yaml = tmp_path / "config.yaml"
+    cfg_yaml.write_text(
+        "- llm_model: deepseek-flash\n"
+        "  llm_base_url: https://mock.deepseek.test/\n"
+        "  llm_auth_token: test-token-value\n"
+        "  llm_type: openai_completion\n"
+        "  max_output_tokens: 393216\n",
+        encoding="utf-8",
+    )
+
+    real_ref = Path("/Sites/dsh-addoil/dsh-smartsaver/references/dsh-shift-router")
+    ref_dir = real_ref if real_ref.is_dir() else tmp_path / "ref_shift"
+    if not real_ref.is_dir():
+        (ref_dir / "src").mkdir(parents=True)
+        (ref_dir / "src" / "judge.ts").write_text('export const JUDGE_PROMPT = `System Judge`;', encoding="utf-8")
+        (ref_dir / "src" / "router.ts").write_text("export const reworkPenalty = 3;", encoding="utf-8")
+
+    call_count = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        payload = json.loads(request.content.decode("utf-8"))
+        user_msg = payload["messages"][1]["content"]
+        is_arch = "architecture" in user_msg.lower()
+        verdict = {"tier": "smart" if is_arch else "fast", "confidence": 0.90, "reason": "test", "orchestrate": False}
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": json.dumps(verdict), "reasoning_content": "thinking..."}}],
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 200, "prompt_cache_hit_tokens": 500},
+            },
+        )
+
+    cache_path = tmp_path / "shift_judge_cache.json"
+    rep_live = evaluate_four_baselines(
+        bundle_dir,
+        res_pq,
+        feat_pq,
+        mf_path,
+        split="frozen_milestone_holdout",
+        shift_router_ref_dir=ref_dir,
+        pricing_path=pricing_path,
+        n_bootstrap=100,
+        seed=42,
+        judge_cache_path=cache_path,
+        config_yaml_path=cfg_yaml,
+        run_live_judge=True,
+        judge_transport=httpx.MockTransport(_handler),
+    )
+    assert rep_live.shift_router_judge_mode == "live_llm_judge"
+    assert cache_path.is_file()
+    assert call_count == rep_live.full_split.n_tasks
+    # Exact DeepSeek usage cost per call: (500*0.15 + 500*0.003 + 200*0.6) / 1e6 = 0.0001965
+    expected_total_clf = round(rep_live.full_split.n_tasks * 0.0001965, 6)
+    assert math.isclose(rep_live.full_split.arms["original_dsh_shift_router"].classifier_cost_usd, expected_total_clf, rel_tol=1e-4)
+
+    # Re-running with same cache must hit cache with 0 extra HTTP requests.
+    prev_calls = call_count
+    rep_cached = evaluate_four_baselines(
+        bundle_dir,
+        res_pq,
+        feat_pq,
+        mf_path,
+        split="frozen_milestone_holdout",
+        shift_router_ref_dir=ref_dir,
+        pricing_path=pricing_path,
+        n_bootstrap=100,
+        seed=42,
+        judge_cache_path=cache_path,
+        config_yaml_path=cfg_yaml,
+        run_live_judge=True,
+        judge_transport=httpx.MockTransport(_handler),
+    )
+    assert rep_cached.shift_router_judge_mode == "live_llm_judge_cached"
+    assert call_count == prev_calls

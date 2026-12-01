@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -118,7 +119,13 @@ def features_from_probs(
         for opt in q.options:
             if opt not in q_probs:
                 raise KeyError(f"Missing option {opt!r} for question {q.id!r}")
-            values.append(float(q_probs[opt]))
+            raw_val = q_probs[opt]
+            if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+                raise ValueError(f"Invalid probability type for {q.id}.{opt}: {raw_val!r}")
+            val = float(raw_val)
+            if not math.isfinite(val) or val < 0.0 or val > 1.0:
+                raise ValueError(f"Non-finite or out-of-range probability for {q.id}.{opt}: {val!r}")
+            values.append(val)
     return np.asarray([values], dtype=np.float64)
 
 
@@ -393,13 +400,37 @@ class PolicyEngine:
             for idx, action_key in enumerate(self._supported_actions)
         }
 
+    def _validate_probs_payload(self, probs: Mapping[str, Mapping[str, float]]) -> str | None:
+        if not isinstance(probs, Mapping):
+            return "fail_closed_invalid_probs"
+        for qid, q_probs in probs.items():
+            if not isinstance(q_probs, Mapping) or not q_probs:
+                return "fail_closed_invalid_probs"
+            for raw_val in q_probs.values():
+                if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+                    return "fail_closed_invalid_probs"
+                val = float(raw_val)
+                if not math.isfinite(val) or val < 0.0 or val > 1.0:
+                    return "fail_closed_invalid_probs"
+
+        if self._has_critical_unclear(probs):
+            return "fail_closed_unclear"
+
+        for q in self.questions:
+            q_probs = probs.get(q.id)
+            if not isinstance(q_probs, Mapping) or any(opt not in q_probs for opt in q.options):
+                return "fail_closed_missing_question"
+        return None
+
     def _has_critical_unclear(self, probs: Mapping[str, Mapping[str, float]]) -> bool:
         for qid in self.critical_question_ids:
             q_probs = probs.get(qid)
             if not isinstance(q_probs, Mapping) or not q_probs:
                 return True
-            unclear_p = float(q_probs.get("unclear", 1.0))
-            if unclear_p >= self.cache_cfg.critical_unclear_threshold:
+            if "unclear" not in q_probs:
+                return True
+            unclear_p = float(q_probs["unclear"])
+            if not math.isfinite(unclear_p) or unclear_p >= self.cache_cfg.critical_unclear_threshold:
                 return True
             best_opt = max(q_probs.items(), key=lambda item: (float(item[1]), item[0] == "unclear"))[0]
             if best_opt == "unclear":
@@ -483,10 +514,11 @@ class PolicyEngine:
             else self._rework_cost_usd
         )
 
-        # 1. Critical question "unclear" or missing -> Fail-Closed to strong_anchor.
-        if self._has_critical_unclear(probs):
+        # 1. Validate finite probability bounds & critical question "unclear" -> Fail-Closed.
+        fail_reason = self._validate_probs_payload(probs)
+        if fail_reason is not None:
             return self._fail_closed_decision(
-                reason="fail_closed_unclear",
+                reason=fail_reason,
                 candidates=candidates,
                 cache_state=cache_state,
                 strong_anchor=strong_anchor,
@@ -514,6 +546,16 @@ class PolicyEngine:
         except KeyError:
             return self._fail_closed_decision(
                 reason="fail_closed_missing_question",
+                candidates=candidates,
+                cache_state=cache_state,
+                strong_anchor=strong_anchor,
+                expected_output_tokens=expected_output_tokens,
+                task_cost_overrides=task_cost_overrides,
+                rework_total=rework_total,
+            )
+        except ValueError:
+            return self._fail_closed_decision(
+                reason="fail_closed_invalid_probs",
                 candidates=candidates,
                 cache_state=cache_state,
                 strong_anchor=strong_anchor,
