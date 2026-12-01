@@ -692,6 +692,113 @@ def test_evolution_gate_supports_local_regression_revised_questions_and_rejects_
         evaluate_evolution_gate(tampered_dir, stable, res_pq, feat_pq, mf)
 
 
+def test_evolution_gate_rejects_nan_or_out_of_range_features_and_local_split_column_leakage(tmp_path: Path):
+    _, cand_good, stable, res_pq, feat_pq, mf = _build_gate_fixtures(tmp_path)
+    mf_obj = json.loads(mf.read_text(encoding="utf-8"))
+    val_tid = mf_obj["splits"]["auto_gate_val"][0]
+
+    # Finding 1a: NaN cell in features_pq must raise ValueError instead of silently fail-closing
+    feat_nan_df = pd.read_parquet(feat_pq)
+    feat_nan_df.loc[feat_nan_df["task_id"] == val_tid, "q__q_arch__yes"] = np.nan
+    feat_nan_pq = tmp_path / "feat_nan.parquet"
+    feat_nan_df.to_parquet(feat_nan_pq, index=False)
+    with pytest.raises(ValueError, match="Missing or non-numeric"):
+        evaluate_evolution_gate(cand_good, stable, res_pq, feat_nan_pq, mf)
+
+    # Finding 1b: Out-of-range or inf probability must raise ValueError
+    for bad_val in (-0.1, 1.25, float("inf")):
+        feat_bad_df = pd.read_parquet(feat_pq)
+        feat_bad_df.loc[feat_bad_df["task_id"] == val_tid, "q__q_arch__yes"] = bad_val
+        feat_bad_pq = tmp_path / f"feat_bad_{abs(bad_val)}.parquet"
+        feat_bad_df.to_parquet(feat_bad_pq, index=False)
+        with pytest.raises(ValueError, match="Out-of-range or non-finite"):
+            evaluate_evolution_gate(cand_good, stable, res_pq, feat_bad_pq, mf)
+
+    # Finding 1c: local_regression_features_pq missing candidate question column -> NaN after concat -> ValueError
+    revised_qs = [
+        QuestionSpec(id="q_arch", prompt="Does this task require multi-module architectural changes?", options=["yes", "no", "unclear"]),
+        QuestionSpec(id="q_conc", prompt="Does this task alter concurrency or state locks?", options=["yes", "no", "unclear"]),
+    ]
+    feat_rev_df = pd.read_parquet(feat_pq)
+    feat_rev_df["q__q_conc__yes"] = 0.15
+    feat_rev_df["q__q_conc__no"] = 0.80
+    feat_rev_df["q__q_conc__unclear"] = 0.05
+    feat_rev_pq = tmp_path / "feat_rev.parquet"
+    feat_rev_df.to_parquet(feat_rev_pq, index=False)
+    cand_revised = tmp_path / "bundles" / "v3_revised_missing_local_col"
+    _write_policy_bundle(cand_revised, policy_version="v3_revised_missing_local_col", questions=revised_qs, mode="adaptive_good")
+
+    local_ok_pq = tmp_path / "local_ok.parquet"
+    local_missing_feat_pq = tmp_path / "local_missing_feat.parquet"
+    pd.DataFrame(
+        [
+            {
+                "task_id": "local-real-901",
+                "source_benchmark": "local-telemetry",
+                "group_key": "local:grp-1",
+                "task_text": "Fix formatting",
+                "canonical_model_id": "deepseek-flash",
+                "thinking": None,
+                "harness": "dsh",
+                "n_trials": 1,
+                "pass_rate": 1.0,
+                "failure_type": "value_correct",
+                "input_tokens": None,
+                "output_tokens": None,
+                "cached_tokens": None,
+                "cost_usd": 0.10,
+                "cost_source": "reported",
+                "cost_is_lower_bound": False,
+                "latency_sec": 5.0,
+                "is_proxy_mapping": False,
+                "proxy_penalty_usd": 0.0,
+                "split": "auto_gate_val",
+            }
+        ]
+    ).to_parquet(local_ok_pq, index=False)
+    pd.DataFrame(
+        [
+            {
+                "task_id": "local-real-901",
+                "q__q_arch__yes": 0.05,
+                "q__q_arch__no": 0.90,
+                "q__q_arch__unclear": 0.05,
+                "q__q_style__yes": 0.10,
+                "q__q_style__no": 0.85,
+                "q__q_style__unclear": 0.05,
+                # Missing q__q_conc__* columns -> NaN after pd.concat
+            }
+        ]
+    ).to_parquet(local_missing_feat_pq, index=False)
+    with pytest.raises(ValueError, match="Missing or non-numeric"):
+        evaluate_evolution_gate(
+            cand_revised,
+            stable,
+            res_pq,
+            feat_rev_pq,
+            mf,
+            local_regression_pq=local_ok_pq,
+            local_regression_features_pq=local_missing_feat_pq,
+        )
+
+    # Finding 2: Unregistered task_id in local_regression_pq declaring forbidden split column must raise leakage ValueError
+    for forbidden_split in ("frozen_milestone_holdout", "cv_train", "discovery"):
+        leaked_local_df = pd.read_parquet(local_ok_pq)
+        leaked_local_df["task_id"] = f"unregistered-{forbidden_split}-1"
+        leaked_local_df["split"] = forbidden_split
+        leaked_local_pq = tmp_path / f"local_leak_{forbidden_split}.parquet"
+        leaked_local_df.to_parquet(leaked_local_pq, index=False)
+        with pytest.raises(ValueError, match=f"leakage:.*{forbidden_split}"):
+            evaluate_evolution_gate(
+                cand_good,
+                stable,
+                res_pq,
+                feat_pq,
+                mf,
+                local_regression_pq=leaked_local_pq,
+            )
+
+
 @pytest.mark.asyncio
 async def test_ensure_candidate_question_features_incremental_and_zero_holdout_leakage(tmp_path: Path):
     res_pq, _raw_feat_pq, mf_path, initial_qs, _pricing_path = _build_dataset_fixtures(tmp_path, n_tasks=40)

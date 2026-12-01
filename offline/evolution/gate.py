@@ -185,10 +185,24 @@ def _extract_probs_for_bundle(
     probs_by_task: dict[str, dict[str, dict[str, float]]] = {}
     for tid in task_ids:
         row = deduped.loc[tid]
-        probs_by_task[tid] = {
-            q.id: {opt: float(row[feature_col_name(q.id, opt)]) for opt in q.options}
-            for q in questions
-        }
+        task_probs: dict[str, dict[str, float]] = {}
+        for q in questions:
+            q_probs: dict[str, float] = {}
+            for opt in q.options:
+                col = feature_col_name(q.id, opt)
+                raw_val = row[col]
+                if raw_val is None or pd.isna(raw_val) or isinstance(raw_val, bool):
+                    raise ValueError(
+                        f"Missing or non-numeric feature probability for task {tid!r}, column {col!r}: {raw_val!r}"
+                    )
+                val = float(raw_val)
+                if not math.isfinite(val) or val < 0.0 or val > 1.0:
+                    raise ValueError(
+                        f"Out-of-range or non-finite feature probability for task {tid!r}, column {col!r}: {val!r}"
+                    )
+                q_probs[opt] = val
+            task_probs[q.id] = q_probs
+        probs_by_task[tid] = task_probs
     return probs_by_task
 
 
@@ -345,6 +359,17 @@ def evaluate_evolution_gate(
     if local_regression_pq is not None:
         local_df = _load_canonical_results(local_regression_pq)
         if not local_df.empty:
+            if "split" in local_df.columns:
+                for raw_tid, raw_split in zip(
+                    local_df["task_id"].astype(str).tolist(),
+                    local_df["split"].tolist(),
+                ):
+                    if raw_split is not None and not pd.isna(raw_split):
+                        split_str = str(raw_split).strip()
+                        if split_str and split_str != "auto_gate_val":
+                            raise ValueError(
+                                f"leakage: local_regression_pq row for task {raw_tid!r} declares forbidden split {split_str!r}"
+                            )
             local_tids = sorted(local_df["task_id"].astype(str).unique().tolist())
             for tid in local_tids:
                 split_owner = task_to_split.get(tid)
