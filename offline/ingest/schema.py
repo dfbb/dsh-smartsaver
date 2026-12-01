@@ -142,7 +142,7 @@ class BenchmarkRow(BaseModel):
     group_key: str
     task_text: str
     raw_model_id: str
-    canonical_model_id: str
+    canonical_model_id: str | None = None
     harness: str
     thinking: str | None = None
     n_trials: int = Field(ge=1)
@@ -170,12 +170,18 @@ class BenchmarkRow(BaseModel):
         "group_key",
         "task_text",
         "raw_model_id",
-        "canonical_model_id",
         "harness",
     )
     @classmethod
     def _validate_non_empty(cls, v: str, info) -> str:
         return _require_non_empty(v, info.field_name)
+
+    @field_validator("canonical_model_id")
+    @classmethod
+    def _validate_optional_canonical(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return _require_non_empty(v, "canonical_model_id")
 
 
 _MERGEABLE_TELEMETRY_FIELDS: tuple[str, ...] = (

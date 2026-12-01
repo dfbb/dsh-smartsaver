@@ -1,0 +1,38 @@
+{
+  "deepseek-flash": {
+    "in": 0.15,
+    "cached_in": 0.003,
+    "out": 0.6,
+    "cache_write": 0.15
+  },
+  "claude-opus-5-5": {
+    "in": 5.0,
+    "cached_in": 0.2,
+    "out": 20.0,
+    "cache_write": 6.25
+  },
+  "claude-fable-5-2": {
+    "in": 10.0,
+    "cached_in": 0.2,
+    "out": 40.0,
+    "cache_write": 12.5
+  },
+  "claude-sonnet-5-5": {
+    "in": 2.4,
+    "cached_in": 0.2,
+    "out": 10.0,
+    "cache_write": 3.0
+  },
+  "gpt-6.2-astra": {
+    "in": 8.0,
+    "cached_in": 0.4,
+    "out": 40.0,
+    "cache_write": 8.0
+  },
+  "gpt-6.2-sol": {
+    "in": 2.0,
+    "cached_in": 0.1,
+    "out": 10.0,
+    "cache_write": 2.0
+  }
+}

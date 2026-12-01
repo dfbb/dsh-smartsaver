@@ -1,0 +1,98 @@
+{
+  "DeepSeek V4.1 Flash 1017": {
+    "canonical_model_id": "deepseek-flash",
+    "thinking": null,
+    "is_proxy": false,
+    "proxy_penalty_usd": 0.0
+  },
+  "deepseek/deepseek-v4.1-flash-1017": {
+    "canonical_model_id": "deepseek-flash",
+    "thinking": null,
+    "is_proxy": false,
+    "proxy_penalty_usd": 0.0
+  },
+  "DeepSeek V4.1 Flash|Terminus-2": {
+    "canonical_model_id": "deepseek-flash",
+    "thinking": null,
+    "is_proxy": false,
+    "proxy_penalty_usd": 0.0
+  },
+  "Opus 5.5": {
+    "canonical_model_id": "claude-opus-5-5",
+    "thinking": "max",
+    "is_proxy": false,
+    "proxy_penalty_usd": 0.0
+  },
+  "Claude Opus 5.5": {
+    "canonical_model_id": "claude-opus-5-5",
+    "thinking": "max",
+    "is_proxy": false,
+    "proxy_penalty_usd": 0.0
+  },
+  "anthropic/claude-opus-5.5": {
+    "canonical_model_id": "claude-opus-5-5",
+    "thinking": "max",
+    "is_proxy": false,
+    "proxy_penalty_usd": 0.0
+  },
+  "Fable 5.2": {
+    "canonical_model_id": "claude-fable-5-2",
+    "thinking": "max",
+    "is_proxy": false,
+    "proxy_penalty_usd": 0.0
+  },
+  "Claude Fable 5.2": {
+    "canonical_model_id": "claude-fable-5-2",
+    "thinking": "max",
+    "is_proxy": false,
+    "proxy_penalty_usd": 0.0
+  },
+  "anthropic/claude-fable-5.2": {
+    "canonical_model_id": "claude-fable-5-2",
+    "thinking": "max",
+    "is_proxy": false,
+    "proxy_penalty_usd": 0.0
+  },
+  "Sonnet 5.5": {
+    "canonical_model_id": "claude-sonnet-5-5",
+    "thinking": "max",
+    "is_proxy": false,
+    "proxy_penalty_usd": 0.0
+  },
+  "Claude Sonnet 5.5": {
+    "canonical_model_id": "claude-sonnet-5-5",
+    "thinking": "max",
+    "is_proxy": false,
+    "proxy_penalty_usd": 0.0
+  },
+  "anthropic/claude-sonnet-5.5": {
+    "canonical_model_id": "claude-sonnet-5-5",
+    "thinking": "max",
+    "is_proxy": false,
+    "proxy_penalty_usd": 0.0
+  },
+  "GPT-6.2 Astra": {
+    "canonical_model_id": "gpt-6.2-astra",
+    "thinking": null,
+    "is_proxy": false,
+    "proxy_penalty_usd": 0.0
+  },
+  "gpt-6-astra": {
+    "canonical_model_id": "gpt-6.2-astra",
+    "thinking": null,
+    "is_proxy": true,
+    "proxy_penalty_usd": 0.008
+  },
+  "GPT-6.2 Sol": {
+    "canonical_model_id": "gpt-6.2-sol",
+    "thinking": null,
+    "is_proxy": false,
+    "proxy_penalty_usd": 0.0
+  },
+  "gpt-6.1-sol": {
+    "canonical_model_id": "gpt-6.2-sol",
+    "thinking": null,
+    "is_proxy": true,
+    "proxy_penalty_usd": 0.005
+  }
+}
