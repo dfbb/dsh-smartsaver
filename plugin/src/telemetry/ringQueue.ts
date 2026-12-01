@@ -155,16 +155,15 @@ export class TelemetryRingQueue {
 
   private async runSerialized(explicit: boolean): Promise<void> {
     if (this.inFlight) {
-      if (explicit) {
-        this.rerunRequested = true;
-      }
-      await this.inFlight;
-      if (!explicit || !this.rerunRequested || this.buffer.length === 0) {
+      if (!explicit) {
+        await this.inFlight;
         return;
       }
-      // If another resumed caller already started the retry pass, join it and finish.
-      if (this.inFlight) {
+      this.rerunRequested = true;
+      while (this.inFlight) {
         await this.inFlight;
+      }
+      if (!this.rerunRequested || this.buffer.length === 0) {
         return;
       }
     }

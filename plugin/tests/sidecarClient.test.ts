@@ -305,6 +305,63 @@ describe("SidecarClient & TelemetryRingQueue", () => {
     }
   });
 
+  it("waits for retry drain2 before resolving concurrent flush() when auto-flush was in flight offline", async () => {
+    let online = false;
+    let attemptCount = 0;
+    const deliveredIds: string[] = [];
+
+    let markFirstStarted!: () => void;
+    const firstAttemptStarted = new Promise<void>((resolve) => {
+      markFirstStarted = resolve;
+    });
+    let releaseFirstAttempt!: () => void;
+    const firstAttemptGate = new Promise<void>((resolve) => {
+      releaseFirstAttempt = resolve;
+    });
+
+    const queue = new TelemetryRingQueue("http://127.0.0.1:18790/v1/telemetry", 16, (async (
+      _u,
+      init,
+    ) => {
+      attemptCount += 1;
+      const attemptOnlineAtStart = online;
+      if (attemptCount === 1) {
+        markFirstStarted();
+        await firstAttemptGate;
+      } else {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      if (!attemptOnlineAtStart) {
+        throw new Error("ECONNREFUSED");
+      }
+      const body = JSON.parse(String(init?.body)) as { trace_id: string };
+      deliveredIds.push(body.trace_id);
+      return new Response(null, { status: 202 });
+    }) as typeof fetch);
+
+    // Enqueue triggers background microtask auto-flush (drain1) while offline.
+    queue.enqueue({
+      traceId: "evt-inflight",
+      sessionId: "s-race",
+      routeSource: "sidecar_routed",
+      selectedModel: "deepseek-flash",
+    });
+
+    await firstAttemptStarted;
+
+    // Sidecar comes online while drain1 is still in flight, and callers concurrently flush().
+    online = true;
+    const flushAll = Promise.all([queue.flush(), queue.flush()]);
+
+    // Allow drain1 to reject; drain2 must run and complete BEFORE flushAll resolves.
+    releaseFirstAttempt();
+    await flushAll;
+
+    expect(attemptCount).toBe(2);
+    expect(deliveredIds).toEqual(["evt-inflight"]);
+    expect(queue.size).toBe(0);
+  });
+
   it("aligns outgoing RouteRequest and TelemetryRequest snake_case keys with control_plane_v1.schema.json", async () => {
     const defs = loadContractDefs();
     const routeReqProps = new Set(Object.keys(defs.RouteRequest.properties ?? {}));
