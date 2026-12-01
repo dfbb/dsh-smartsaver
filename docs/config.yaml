@@ -1,0 +1,18 @@
+# 可选字段 thinking: none（默认）或 max（仅 anthropic_message 生效）
+- llm_model: deepseek-flash
+  llm_base_url: https://api.deepseek.com/
+  llm_auth_token: ${DEEPSEEK_TOKEN}
+  llm_type: openai_completion
+  max_output_tokens: 393216  # 推理模型上限；DeepSeek API 允许 [1, 393216]
+- llm_model: claude-opus-5-5,claude-fable-5-2,claude-sonnet-5-5
+  llm_base_url: https://sudocode.run
+  llm_auth_token: ${CLAUDE_TOKEN}
+  llm_type: anthropic_message     # anthropic_message/openai_completion/openai_response
+- llm_model: gpt-6.2-astra,gpt-6.2-sol
+  llm_base_url: https://sudocode.run
+  llm_auth_token: ${GPT_TOKEN}
+  llm_type: openai_completion
+- llm_model: clef
+  llm_base_url: ${CLOUDFLARE_AI_URL}
+  llm_auth_token: ${CLOUDFLARE_TOKEN}
+  llm_type: openai_response

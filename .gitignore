@@ -1,0 +1,29 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Local references & large/runtime data
+references/
+data/raw/
+data/processed/
+data/registry/
+*.sqlite
+*.sqlite*
+*.joblib
+
+# Node / TypeScript plugin
+node_modules/
+plugin/dist/
+*.tsbuildinfo
+
+# Secrets & local workspace artifacts
+.env
+.env.*
+.agy-memory/
+.superpowers/
+.worktrees/
+docs/choose.pdf
+.DS_Store
