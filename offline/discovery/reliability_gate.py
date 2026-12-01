@@ -14,7 +14,7 @@ from typing import Any
 
 import httpx
 import pandas as pd
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from control_plane.config_loader.loader import ExecutionAction, LoadedConfig, load_config
 from control_plane.jev_client.client import (
@@ -34,6 +34,10 @@ _TEACHER_SYSTEM_PROMPT = (
     "answer indeterminate). Reply ONLY with a single JSON object of the form "
     '{"answers": {"<question_id>": "<chosen_option>", ...}}.'
 )
+
+
+class TeacherRefusalError(RuntimeError):
+    """Raised when an upstream teacher refuses or content-filters a task prompt."""
 
 
 class QuestionReliabilityMetrics(BaseModel):
@@ -62,6 +66,7 @@ class ReliabilityReport(BaseModel):
     total_questions: int = 0
     passed_count: int = 0
     rejected_count: int = 0
+    skipped_tasks: list[dict[str, str]] = Field(default_factory=list)
 
 
 def evaluate_label_reliability(
@@ -70,6 +75,8 @@ def evaluate_label_reliability(
     clef_preds: dict[str, dict[str, str]],
     min_teacher_agree: float = 0.85,
     min_clef_match: float = 0.80,
+    *,
+    skipped_tasks: list[dict[str, str]] | None = None,
 ) -> ReliabilityReport:
     """Gate candidate questions by dual-teacher agreement and Clef match on agreed labels."""
     if not (0.0 <= min_teacher_agree <= 1.0):
@@ -164,6 +171,7 @@ def evaluate_label_reliability(
         total_questions=len(ordered_qids),
         passed_count=len(passed_ids),
         rejected_count=len(rejected_reasons),
+        skipped_tasks=list(skipped_tasks or []),
     )
 
 
@@ -423,6 +431,10 @@ async def _classify_teacher_chunk(
 
             data = resp.json()
             if action.llm_type == "anthropic_message":
+                if isinstance(data, dict) and data.get("stop_reason") == "refusal":
+                    raise TeacherRefusalError(
+                        f"Teacher {action.model_id} refused task (stop_reason=refusal)"
+                    )
                 blocks = data.get("content") or []
                 raw_text = "".join(
                     str(b.get("text", ""))
@@ -431,6 +443,14 @@ async def _classify_teacher_chunk(
                 )
             else:
                 choices = data.get("choices") or []
+                if (
+                    choices
+                    and isinstance(choices[0], dict)
+                    and choices[0].get("finish_reason") == "content_filter"
+                ):
+                    raise TeacherRefusalError(
+                        f"Teacher {action.model_id} refused task (finish_reason=content_filter)"
+                    )
                 raw_text = str(choices[0]["message"]["content"]) if choices else ""
 
             try:
@@ -554,6 +574,7 @@ async def run_live_reliability_gate(
     teacher_a_preds: dict[str, dict[str, str]] = {}
     teacher_b_preds: dict[str, dict[str, str]] = {}
     clef_preds: dict[str, dict[str, str]] = {}
+    skipped_tasks: list[dict[str, str]] = []
 
     async with (
         httpx.AsyncClient(**client_kwargs) as http_client,
@@ -569,7 +590,7 @@ async def run_live_reliability_gate(
             tid = task["task_id"]
             text = task["task_text"]
             async with semaphore:
-                ta_res, tb_res, cl_res = await asyncio.gather(
+                results = await asyncio.gather(
                     _classify_task_with_teacher(
                         http_client,
                         teacher_a_action,
@@ -587,12 +608,33 @@ async def run_live_reliability_gate(
                     _classify_task_with_clef(
                         jev_client, text, candidates, clef_chunk_size=clef_chunk_size
                     ),
+                    return_exceptions=True,
                 )
+
+            for res in results:
+                if isinstance(res, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
+                    raise res
+            refusal = next((r for r in results if isinstance(r, TeacherRefusalError)), None)
+            if refusal is not None:
+                skipped_tasks.append({"task_id": tid, "reason": _safe_exc_summary(refusal)})
+                return
+            for res in results:
+                if isinstance(res, BaseException):
+                    raise res
+
+            ta_res, tb_res, cl_res = results
+            assert isinstance(ta_res, dict) and isinstance(tb_res, dict) and isinstance(cl_res, dict)
             teacher_a_preds[tid] = ta_res
             teacher_b_preds[tid] = tb_res
             clef_preds[tid] = cl_res
 
         await asyncio.gather(*(_eval_one(t) for t in sampled_tasks))
+
+    if not teacher_a_preds:
+        raise RuntimeError(
+            f"All {len(sampled_tasks)} sampled tasks were refused by upstream teachers; zero valid tasks remain"
+        )
+    skipped_tasks.sort(key=lambda item: item["task_id"])
 
     report = evaluate_label_reliability(
         teacher_a=teacher_a_preds,
@@ -600,6 +642,7 @@ async def run_live_reliability_gate(
         clef_preds=clef_preds,
         min_teacher_agree=min_teacher_agree,
         min_clef_match=min_clef_match,
+        skipped_tasks=skipped_tasks,
     )
     passed_set = set(report.passed_question_ids)
     passed_questions = [q for q in candidates if q.id in passed_set]
@@ -737,8 +780,8 @@ def main(argv: list[str] | None = None) -> int:
         encoding="utf-8",
     )
     print(
-        f"Reliability gate ({mode}): {report.passed_count}/{report.total_questions} passed -> {args.out} "
-        f"(report: {report_path})"
+        f"Reliability gate ({mode}): {report.passed_count}/{report.total_questions} passed "
+        f"({len(report.skipped_tasks)} skipped) -> {args.out} (report: {report_path})"
     )
     return 0
 

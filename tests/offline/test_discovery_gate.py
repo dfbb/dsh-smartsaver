@@ -13,6 +13,7 @@ from control_plane.jev_client.client import JevDecisionClient, QuestionSpec
 from offline.discovery.packet import build_discovery_diff_packet, main as packet_main
 from offline.discovery.reliability_gate import (
     ReliabilityReport,
+    TeacherRefusalError,
     _classify_task_with_clef,
     _classify_task_with_teacher,
     evaluate_label_reliability,
@@ -728,3 +729,180 @@ def test_clef_recovers_from_transient_httpx_error_across_chunks():
     )
     assert stub.calls == 3  # 1 failure + 2 successful chunks
     assert stub_labels == {f"q{i}": "yes" for i in range(12)}
+
+
+def test_teacher_refusal_skips_task_without_retry_and_records_skipped(tmp_path: Path):
+    """Verify stop_reason=refusal / finish_reason=content_filter skips task without retrying."""
+    questions = [
+        QuestionSpec(id=f"q{i}", prompt=f"Refusal Q{i}?", options=["yes", "no", "unclear"])
+        for i in range(30)
+    ]
+    refusal_calls = 0
+
+    def refusal_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal refusal_calls
+        refusal_calls += 1
+        url = str(req.url)
+        body = json.loads(req.content.decode("utf-8"))
+        if "@cf/cloudflare/clef" in url:
+            answers = {
+                qid: {
+                    "type": "choice",
+                    "choice": "yes",
+                    "probabilities": {"yes": 0.9, "no": 0.05, "unclear": 0.05},
+                }
+                for qid in body["questions"]
+            }
+            return httpx.Response(200, json={"success": True, "result": {"model": "clef", "answers": answers}})
+
+        user_content = body["messages"][-1]["content"]
+        payload = json.loads(user_content.split("\n\n", 1)[1])
+        chunk_qids = [item["id"] for item in payload["questions"]]
+
+        if url.endswith("/v1/messages"):
+            if "constrained-molecular-search" in payload["task_description"]:
+                return httpx.Response(
+                    200,
+                    json={"stop_reason": "refusal", "content": []},
+                )
+            answers = {qid: "yes" for qid in chunk_qids}
+            return httpx.Response(
+                200,
+                json={"content": [{"type": "text", "text": json.dumps({"answers": answers})}]},
+            )
+        if url.endswith("/v1/chat/completions"):
+            if "content-filter-trigger" in payload["task_description"]:
+                return httpx.Response(
+                    200,
+                    json={"choices": [{"finish_reason": "content_filter", "message": {"content": ""}}]},
+                )
+            answers = {qid: "yes" for qid in chunk_qids}
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": json.dumps({"answers": answers})}}]},
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    loaded_cfg = LoadedConfig(
+        decision_model=DecisionModelConfig(
+            model_id="clef",
+            base_url="https://cf.example/ai/run/",
+            auth_token="secret-cf",
+            llm_type="openai_response",
+        ),
+        execution_actions=[
+            ExecutionAction(
+                model_id="deepseek-flash",
+                thinking=None,
+                base_url="https://api.deepseek.com/",
+                auth_token="secret-ds",
+                llm_type="openai_completion",
+                max_output_tokens=393216,
+                model_family="deepseek",
+                endpoint_family="api.deepseek.com:openai_completion",
+            ),
+            ExecutionAction(
+                model_id="claude-opus-5-5",
+                thinking="none",
+                base_url="https://sudocode.run",
+                auth_token="secret-claude",
+                llm_type="anthropic_message",
+                max_output_tokens=None,
+                model_family="claude",
+                endpoint_family="sudocode.run:anthropic_message",
+            ),
+            ExecutionAction(
+                model_id="gpt-6.2-sol",
+                thinking=None,
+                base_url="https://sudocode.run",
+                auth_token="secret-gpt",
+                llm_type="openai_completion",
+                max_output_tokens=None,
+                model_family="gpt",
+                endpoint_family="sudocode.run:openai_completion",
+            ),
+        ],
+        flash_anchor=ExecutionAction(
+            model_id="deepseek-flash",
+            thinking=None,
+            base_url="https://api.deepseek.com/",
+            auth_token="secret-ds",
+            llm_type="openai_completion",
+            max_output_tokens=393216,
+            model_family="deepseek",
+            endpoint_family="api.deepseek.com:openai_completion",
+        ),
+        strong_anchor=ExecutionAction(
+            model_id="claude-opus-5-5",
+            thinking="none",
+            base_url="https://sudocode.run",
+            auth_token="secret-claude",
+            llm_type="anthropic_message",
+            max_output_tokens=None,
+            model_family="claude",
+            endpoint_family="sudocode.run:anthropic_message",
+        ),
+        raw_entries_count=4,
+    )
+
+    # 1. Direct _classify_task_with_teacher raises TeacherRefusalError immediately (1 attempt, not 3)
+    async def _check_direct():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(refusal_handler)) as hc:
+            with pytest.raises(TeacherRefusalError, match="refusal"):
+                await _classify_task_with_teacher(
+                    hc,
+                    loaded_cfg.execution_actions[1],
+                    "Task constrained-molecular-search prompt.",
+                    questions,
+                    teacher_chunk_size=15,
+                    max_attempts=3,
+                )
+            assert refusal_calls == 1
+
+            refusal_calls_before_gpt = refusal_calls
+            with pytest.raises(TeacherRefusalError, match="content_filter"):
+                await _classify_task_with_teacher(
+                    hc,
+                    loaded_cfg.execution_actions[2],
+                    "Task content-filter-trigger prompt.",
+                    questions,
+                    teacher_chunk_size=15,
+                    max_attempts=3,
+                )
+            assert refusal_calls - refusal_calls_before_gpt == 1
+
+    asyncio.run(_check_direct())
+
+    # 2. run_live_reliability_gate skips refused task and computes metrics on remaining valid task
+    sampled = [
+        {"task_id": "refused-task", "source_benchmark": "search-swe", "task_text": "constrained-molecular-search"},
+        {"task_id": "valid-task", "source_benchmark": "maxxbench", "task_text": "normal coding task"},
+    ]
+    report, passed_qs = asyncio.run(
+        run_live_reliability_gate(
+            candidates=questions,
+            sampled_tasks=sampled,
+            loaded_config=loaded_cfg,
+            teacher_chunk_size=15,
+            clef_chunk_size=9,
+            transport=httpx.MockTransport(refusal_handler),
+        )
+    )
+    assert len(passed_qs) == 30
+    assert len(report.skipped_tasks) == 1
+    assert report.skipped_tasks[0]["task_id"] == "refused-task"
+    assert "refusal" in report.skipped_tasks[0]["reason"]
+    assert report.per_question_metrics["q0"].n_tasks == 1
+
+    # 3. If all tasks refuse, run_live_reliability_gate raises RuntimeError
+    with pytest.raises(RuntimeError, match="zero valid tasks"):
+        asyncio.run(
+            run_live_reliability_gate(
+                candidates=questions,
+                sampled_tasks=[sampled[0]],
+                loaded_config=loaded_cfg,
+                teacher_chunk_size=15,
+                clef_chunk_size=9,
+                transport=httpx.MockTransport(refusal_handler),
+            )
+        )
