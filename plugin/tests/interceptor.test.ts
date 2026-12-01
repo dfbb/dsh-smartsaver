@@ -281,4 +281,30 @@ describe("Routing Packet & Turn Gate", () => {
     });
     expect(newTurnFreshRoute).toEqual({ action: "route_now" });
   });
+
+  it("ignores attachments inside excluded hidden or tool messages when building RoutingPacket standalone", () => {
+    const res = buildRoutingPacket({
+      requestText: "Check status",
+      loadedSkillPrefix: "",
+      hasAttachment: false,
+      messages: [
+        {
+          role: "tool",
+          visible: false,
+          attachments: [{ name: "old.png" }],
+          content: [{ type: "image", url: "https://example.com/old.png" }],
+        },
+        {
+          role: "user",
+          hidden: true,
+          content: [{ type: "document", name: "hidden.pdf" }],
+        },
+        { role: "user", visible: true, text: "Previous visible question" },
+      ],
+    });
+    expect(res.status).toBe("ok");
+    if (res.status === "ok") {
+      expect(res.packet.lastTwoVisibleMessages).toEqual(["Previous visible question"]);
+    }
+  });
 });

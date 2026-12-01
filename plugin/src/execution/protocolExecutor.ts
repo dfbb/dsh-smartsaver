@@ -333,6 +333,21 @@ function convertAnthropicToolUseToOpenAi(block: Record<string, unknown>, index: 
   };
 }
 
+function pushOpenAiToolMessage(
+  formatted: Record<string, unknown>[],
+  msg: ConversationMessage,
+  content: string,
+): void {
+  const entry: Record<string, unknown> = {
+    role: "tool",
+    content,
+  };
+  if ("tool_call_id" in msg && msg.tool_call_id !== undefined) {
+    entry.tool_call_id = msg.tool_call_id;
+  }
+  formatted.push(entry);
+}
+
 function formatOpenAiMessages(
   messages: readonly ConversationMessage[],
   explicitSystem?: string,
@@ -434,6 +449,23 @@ function formatOpenAiMessages(
         continue;
       }
 
+      const normalizedRole = role.trim().toLowerCase();
+      if (normalizedRole === "tool" || normalizedRole === "tool_output") {
+        const toolContent =
+          otherBlocks.length === 0
+            ? textParts.length > 0
+              ? textParts.join("\n")
+              : typeof msg.text === "string"
+                ? msg.text
+                : ""
+            : serializeToolContentToString([
+                ...textParts.map((t) => ({ type: "text", text: t })),
+                ...otherBlocks,
+              ]);
+        pushOpenAiToolMessage(formatted, msg, toolContent);
+        continue;
+      }
+
       if (textParts.length === 0 && otherBlocks.length === 0) {
         if (typeof msg.text === "string" && msg.text.length > 0) {
           formatted.push({ role, content: msg.text });
@@ -456,15 +488,9 @@ function formatOpenAiMessages(
     }
 
     const rawText = typeof msg.content === "string" ? msg.content : extractMessageText(msg);
-    if (role === "tool" || role === "tool_output") {
-      const entry: Record<string, unknown> = {
-        role: "tool",
-        content: rawText,
-      };
-      if ("tool_call_id" in msg && msg.tool_call_id !== undefined) {
-        entry.tool_call_id = msg.tool_call_id;
-      }
-      formatted.push(entry);
+    const normalizedRole = role.trim().toLowerCase();
+    if (normalizedRole === "tool" || normalizedRole === "tool_output") {
+      pushOpenAiToolMessage(formatted, msg, rawText);
       continue;
     }
 

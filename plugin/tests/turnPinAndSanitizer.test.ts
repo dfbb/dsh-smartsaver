@@ -358,4 +358,33 @@ describe("TurnPin & Model-Transition Context Sanitization", () => {
       }),
     ).toThrow(/Circular reference detected/);
   });
+
+  it("forces sanitization on same-family calls when forceSanitize is true and omits empty content on tool_calls messages", () => {
+    const history: ConversationMessage[] = [
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "old-opus-thought", signature: "old-sig" },
+          { type: "text", text: "ok" },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "thinking", thinking: "tool-step-thought", signature: "sig-tc" }],
+        tool_calls: [{ id: "tc-only", type: "function", function: { name: "ls", arguments: "{}" } }],
+      },
+    ];
+
+    const forced = sanitizeForModelTransition(history, GPT_SAME_PROXY, GPT_SAME_PROXY, {
+      forceSanitize: true,
+    });
+    expect(forced).not.toBe(history);
+    expect(JSON.stringify(forced)).not.toContain("old-sig");
+    expect(JSON.stringify(forced)).not.toContain("sig-tc");
+    expect(forced[1]).toEqual({
+      role: "assistant",
+      tool_calls: [{ id: "tc-only", type: "function", function: { name: "ls", arguments: "{}" } }],
+    });
+    expect("content" in forced[1]!).toBe(false);
+  });
 });

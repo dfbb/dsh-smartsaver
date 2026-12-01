@@ -106,7 +106,7 @@ export class TelemetryRingQueue {
     if (!Number.isInteger(maxItems) || maxItems <= 0) {
       throw new RangeError(`maxItems must be a positive integer, got ${String(maxItems)}`);
     }
-    this.endpointUrl = endpointUrl;
+    this.endpointUrl = endpointUrl.trim();
     this.maxItems = maxItems;
     this.fetchImpl = fetchImpl;
     const candidateTimeout = options.timeoutMs ?? DEFAULT_TELEMETRY_TIMEOUT_MS;
@@ -210,6 +210,7 @@ export class TelemetryRingQueue {
         body: JSON.stringify(wirePayload),
         signal: controller.signal,
       });
+      void response.body?.cancel?.().catch(() => undefined);
       return response.ok;
     })();
     postWork.catch(() => undefined);

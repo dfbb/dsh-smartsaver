@@ -935,3 +935,33 @@ def test_shift_router_real_judge_runner_non_tautology_and_usage_cost(tmp_path: P
     )
     assert rep_cached.shift_router_judge_mode == "live_llm_judge_cached"
     assert call_count == prev_calls
+
+
+def test_default_thinking_switch_breaks_cache_is_false_and_v1_bundle_integrity():
+    cfg_default = CacheControlConfig()
+    assert cfg_default.thinking_switch_breaks_cache is False
+
+    strong_max, strong_none, _, _, _ = _actions()
+    state = CacheState(
+        sticky_model="claude-opus-5-5",
+        sticky_thinking="max",
+        sticky_model_family="claude",
+        sticky_endpoint_family=strong_max.endpoint_family,
+        prefix_tokens=8000,
+        expected_new_tokens=400,
+        seconds_since_last_turn=20.0,
+    )
+    assert estimate_effective_cost(strong_none, state, _mock_pricing(), cfg_default)[1] is True
+
+    real_v1 = Path("/Sites/dsh-addoil/dsh-smartsaver/data/registry/v1")
+    if real_v1.is_dir():
+        override_engine = PolicyEngine.from_bundle(
+            real_v1,
+            cache_cfg=CacheControlConfig(thinking_switch_breaks_cache=False),
+        )
+        assert override_engine.cache_cfg.thinking_switch_breaks_cache is False
+        assert (
+            override_engine.bundle_sha256
+            == "ca4acb26a65d636a34dd547279403f2570d4ddb57e58541cec654eaba0b8a413"
+        )
+

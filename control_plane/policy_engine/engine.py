@@ -365,8 +365,10 @@ class PolicyEngine:
             str(alias): decode_action_key(target)
             for alias, target in policy_raw.get("alias_table", {}).items()
         }
-        effective_cfg = cache_cfg or CacheControlConfig(
-            **policy_raw.get("cache_control_config", {})
+        effective_cfg = (
+            cache_cfg
+            if cache_cfg is not None
+            else CacheControlConfig(**policy_raw.get("cache_control_config", {}))
         )
         effective_pricing = _resolve_default_pricing(pricing or policy_raw.get("pricing_table"))
 

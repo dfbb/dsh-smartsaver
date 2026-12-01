@@ -14,6 +14,11 @@ export interface SanitizeTransitionOptions {
    * model from `thinking: "max"` (or unknown source) to `thinking: "none"`.
    */
   stripThinkingOnAnthropicDisable?: boolean;
+  /**
+   * When true, history contains messages from another `(modelFamily, llmType)`
+   * or an earlier thinking-disable strip, so reference preservation is disabled.
+   */
+  forceSanitize?: boolean;
 }
 
 const PRIVATE_REASONING_BLOCK_TYPES = new Set<string>([
@@ -129,6 +134,7 @@ function sanitizeMessage(msg: ConversationMessage): ConversationMessage | undefi
     if (!hasToolCalls && !hasText) {
       return undefined;
     }
+    delete out.content;
   }
 
   return out as ConversationMessage;
@@ -139,6 +145,9 @@ function shouldPreserveOriginalReference(
   toSpec: ModelTransitionSpec,
   opts?: SanitizeTransitionOptions,
 ): boolean {
+  if (opts?.forceSanitize === true) {
+    return false;
+  }
   const stripOnDisable = opts?.stripThinkingOnAnthropicDisable === true;
   if (fromSpec === null) {
     return (

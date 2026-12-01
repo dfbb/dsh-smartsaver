@@ -49,7 +49,7 @@ class CacheControlConfig:
     hysteresis_abs_usd: float = 0.002
     same_family_penalty_factor: float = 1.5
     cross_endpoint_penalty_factor: float = 2.0
-    thinking_switch_breaks_cache: bool = True
+    thinking_switch_breaks_cache: bool = False
     rebound_prob: float = 0.35
     critical_unclear_threshold: float = 0.50
     default_rework_cost_usd: float = 0.50

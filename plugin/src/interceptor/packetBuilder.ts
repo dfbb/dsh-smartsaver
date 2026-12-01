@@ -134,11 +134,11 @@ export function buildRoutingPacket(input: BuildRoutingPacketInput): PacketBuildR
     if (!isRecord(msg)) {
       continue;
     }
-    if (!hasAnyAttachment && messageHasAttachment(msg)) {
-      hasAnyAttachment = true;
-    }
     if (isExcludedMessage(msg)) {
       continue;
+    }
+    if (!hasAnyAttachment && messageHasAttachment(msg)) {
+      hasAnyAttachment = true;
     }
     const text = extractVisibleText(msg);
     if (text.length > 0) {

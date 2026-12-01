@@ -37,6 +37,8 @@ export interface FallbackRunnerOptions {
   thinkingSwitchBreaksCache?: boolean;
   /** Optional custom predicate classifying retryable errors. */
   isRetryable?: (err: unknown) => boolean;
+  /** Optional abort signal cancelling execution immediately without retries or escalation. */
+  signal?: AbortSignal;
 }
 
 /** Aggregated execution outcome including escalation, retry, and cache telemetry. */
@@ -71,7 +73,7 @@ function defaultSleep(ms: number): Promise<void> {
 export function isCacheCompatible(
   prev: Pick<ExecutionModelSpec, "modelId" | "thinking" | "endpointFamily">,
   next: Pick<ExecutionModelSpec, "modelId" | "thinking" | "endpointFamily">,
-  thinkingSwitchBreaksCache: boolean = true,
+  thinkingSwitchBreaksCache: boolean = false,
 ): boolean {
   if (prev.modelId !== next.modelId) {
     return false;
@@ -85,8 +87,27 @@ export function isCacheCompatible(
   return true;
 }
 
+function isAbortError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "name" in err &&
+    (err as { name?: unknown }).name === "AbortError"
+  );
+}
+
+function createAbortError(signal?: AbortSignal): Error {
+  if (signal && isAbortError(signal.reason) && signal.reason instanceof Error) {
+    return signal.reason;
+  }
+  return Object.assign(new Error("Execution aborted"), { name: "AbortError" });
+}
+
 /** Classify whether an execution error is transient (429/5xx/network/timeout). */
 export function isTransientExecutionError(err: unknown): boolean {
+  if (isAbortError(err)) {
+    return false;
+  }
   if (typeof err === "object" && err !== null && "status" in err) {
     const status = (err as { status?: unknown }).status;
     if (typeof status === "number" && NON_RETRYABLE_STATUSES.has(status)) {
@@ -122,7 +143,11 @@ export async function executeWithFallbackChain(
   const baseBackoffMs = Math.max(0, opts.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS);
   const sleepFn = opts.sleepFn ?? defaultSleep;
   const isRetryable = opts.isRetryable ?? isTransientExecutionError;
-  const thinkingBreaksCache = opts.thinkingSwitchBreaksCache ?? true;
+  const thinkingBreaksCache = opts.thinkingSwitchBreaksCache ?? false;
+
+  if (opts.signal?.aborted) {
+    throw createAbortError(opts.signal);
+  }
 
   const attemptedModels: string[] = [];
   let retryCount = 0;
@@ -133,6 +158,9 @@ export async function executeWithFallbackChain(
     attemptedModels.push(spec.modelId);
 
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      if (opts.signal?.aborted) {
+        throw createAbortError(opts.signal);
+      }
       try {
         const res = await runner(spec, { chainIndex, retryAttempt: attempt });
         const inputTokens = Math.max(0, res.inputTokens);
@@ -160,6 +188,11 @@ export async function executeWithFallbackChain(
           ...(res.raw !== undefined ? { raw: res.raw } : {}),
         };
       } catch (err) {
+        if (opts.signal?.aborted || isAbortError(err)) {
+          throw isAbortError(err) && err instanceof Error
+            ? err
+            : createAbortError(opts.signal);
+        }
         lastError = err;
         if (!isRetryable(err) || attempt >= maxRetries) {
           break;
@@ -167,6 +200,9 @@ export async function executeWithFallbackChain(
         const delayMs = baseBackoffMs * 2 ** attempt;
         if (delayMs > 0) {
           await sleepFn(delayMs);
+        }
+        if (opts.signal?.aborted) {
+          throw createAbortError(opts.signal);
         }
         retryCount += 1;
       }

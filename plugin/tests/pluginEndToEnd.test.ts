@@ -8,7 +8,9 @@ import {
   buildProviderPayload,
   executeProviderRequest,
 } from "../src/execution/protocolExecutor.js";
-import { executeWithFallbackChain } from "../src/execution/fallbackRunner.js";
+import { executeWithFallbackChain, isCacheCompatible } from "../src/execution/fallbackRunner.js";
+import { buildRoutingPacket } from "../src/interceptor/packetBuilder.js";
+import { sanitizeForModelTransition } from "../src/execution/contextSanitizer.js";
 import {
   assertPrefixByteStable,
   serializeStablePrefix,
@@ -1584,5 +1586,781 @@ describe("Adaptive Router Plugin End-to-End (DSH Host Lifecycle & Standalone)", 
 
     await plugin.flushTelemetry();
     expect(telemetrySent[0]?.thinking).toBe("max");
+  });
+
+  it("persists cross-family sanitization across Step 2+ & subsequent turns and preserves Step 1 -> Step 2 byte stability", async () => {
+    let routeCalls = 0;
+    const mockFetch = (async (url: string | URL | Request) => {
+      const target = typeof url === "string" ? url : url.toString();
+      if (target.endsWith("/v1/route")) {
+        routeCalls += 1;
+        const isTurn1 = routeCalls === 1;
+        return new Response(
+          JSON.stringify({
+            trace_id: `rt-persist-san-${routeCalls}`,
+            session_id: "sess-persist-san",
+            route_source: "sidecar_routed",
+            selected_model: isTurn1 ? "claude-opus-5-5" : "gpt-6.2-sol",
+            thinking: isTurn1 ? "max" : null,
+            fallback_chain: [],
+            policy_version: "v1",
+            bucket: "stable",
+            rollout_id: "r1",
+            decision_reason: "test",
+            clef_called: true,
+            clef_probs: {},
+            classifier_cost_usd: 0.0001,
+            clef_latency_ms: 10,
+            local_latency_ms: 1,
+            cache_suppressed_downgrade: false,
+            cache_break: false,
+            expected_cost_usd: 0.01,
+            selected_expected_loss: 0.01,
+          }),
+          { status: 200 },
+        );
+      }
+      if (target.endsWith("/v1/telemetry")) {
+        return new Response(JSON.stringify({ status: "accepted", event_id: 1, trace_id: "ok" }), {
+          status: 202,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const plugin = createAdaptiveRouterPlugin({
+      config: sampleConfig,
+      sidecarUrl: "http://127.0.0.1:18790",
+      fetchImpl: mockFetch,
+    });
+    const host = createMockHostHarness();
+    plugin.apply(host.ctx);
+
+    const { agent } = makeAgent("sess-persist-san");
+    const tools: DshToolDefinition[] = [{ name: "read_file", approvalRequired: false }];
+
+    // Turn 1: claude-opus-5-5:max produces thinking + signature
+    const t1UserMsg = {
+      role: "user" as const,
+      visible: true,
+      content: [{ type: "text", text: "Inspect repo" }],
+    };
+    await host.emitPreStep({ agent, messages: [t1UserMsg], turn: 1, step: 1 });
+    await host.emitRequest(agent, { provider: "claude", model: "claude-opus-5-5", tools });
+    const t1AssistantMsg = {
+      role: "assistant" as const,
+      source: { kind: "assistant", provider: "claude", model: "claude-opus-5-5" },
+      content: [
+        { type: "thinking", thinking: "secret-opus-chain", signature: "sig-opus-persist" },
+        { type: "text", text: "Repo looks healthy." },
+      ],
+    };
+    host.emitSessionEvent(agent.session, {
+      type: "assistant/message",
+      data: {
+        message: t1AssistantMsg,
+        usage: { inputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 500, outputTokens: 30 },
+      },
+    });
+    await host.emitTurnStopping(agent);
+
+    // Turn 2 Step 1: switches to gpt-6.2-sol and emits tool_use
+    const t2UserMsg = {
+      role: "user" as const,
+      visible: true,
+      content: [{ type: "text", text: "Check package.json" }],
+    };
+    const t2Step1Input = [t1UserMsg, t1AssistantMsg, t2UserMsg];
+    const pre2Step1 = await host.emitPreStep({ agent, messages: t2Step1Input, turn: 2, step: 1 });
+    const req2Step1 = await host.emitRequest(agent, {
+      provider: "claude",
+      model: "claude-opus-5-5",
+      tools,
+      messages: pre2Step1.kind !== "reject" ? pre2Step1.messages : t2Step1Input,
+    });
+    const step1Messages = req2Step1.messages ?? [];
+    expect(JSON.stringify(pre2Step1)).not.toContain("secret-opus-chain");
+    expect(JSON.stringify(pre2Step1)).not.toContain("sig-opus-persist");
+    expect(JSON.stringify(req2Step1.messages)).not.toContain("secret-opus-chain");
+    expect(JSON.stringify(req2Step1.messages)).not.toContain("sig-opus-persist");
+
+    const gptToolUseMsg = {
+      role: "assistant" as const,
+      source: { kind: "assistant", provider: "gpt", model: "gpt-6.2-sol" },
+      content: [{ type: "tool_use", id: "gpt-tu-1", name: "read_file", input: { path: "package.json" } }],
+    };
+    host.emitSessionEvent(agent.session, {
+      type: "assistant/message",
+      data: {
+        message: gptToolUseMsg,
+        usage: { inputTokens: 300, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 20 },
+      },
+    });
+
+    // Turn 2 Step 2: tool_result continuation on gpt-6.2-sol (canonical host history still holds Turn 1 thinking!)
+    const t2Step2Input = [
+      ...t2Step1Input,
+      gptToolUseMsg,
+      { role: "user" as const, content: [{ type: "tool_result", tool_use_id: "gpt-tu-1", content: '{"name":"dsh"}' }] },
+    ];
+    const pre2Step2 = await host.emitPreStep({ agent, messages: t2Step2Input, turn: 2, step: 2 });
+    const req2Step2 = await host.emitRequest(agent, {
+      provider: "gpt",
+      model: "gpt-6.2-sol",
+      tools,
+      messages: pre2Step2.kind !== "reject" ? pre2Step2.messages : t2Step2Input,
+    });
+    expect(JSON.stringify(pre2Step2)).not.toContain("secret-opus-chain");
+    expect(JSON.stringify(pre2Step2)).not.toContain("sig-opus-persist");
+    expect(JSON.stringify(req2Step2.messages)).not.toContain("secret-opus-chain");
+    expect(JSON.stringify(req2Step2.messages)).not.toContain("sig-opus-persist");
+
+    // Step 1 -> Step 2 prefix on gpt-6.2-sol must remain 100% byte-stable!
+    const prefixStep1 = serializeStablePrefix({ system: "sys", tools, messages: step1Messages });
+    const prefixStep2 = serializeStablePrefix({
+      system: "sys",
+      tools,
+      messages: req2Step2.messages ?? [],
+    });
+    expect(assertPrefixByteStable(prefixStep1, prefixStep2)).toBe(true);
+
+    host.emitSessionEvent(agent.session, {
+      type: "assistant/message",
+      data: {
+        message: {
+          role: "assistant",
+          source: { kind: "assistant", provider: "gpt", model: "gpt-6.2-sol" },
+          content: [{ type: "text", text: "Read package.json." }],
+        },
+        usage: { inputTokens: 350, cacheReadTokens: 300, cacheWriteTokens: 0, outputTokens: 15 },
+      },
+    });
+    await host.emitTurnStopping(agent);
+
+    // Turn 3: still gpt-6.2-sol -> must STILL sanitize Turn 1 Anthropic thinking/signature!
+    const t3Input = [
+      ...t2Step2Input,
+      { role: "assistant" as const, content: [{ type: "text", text: "Read package.json." }] },
+      { role: "user" as const, visible: true, content: [{ type: "text", text: "Summarize." }] },
+    ];
+    const pre3 = await host.emitPreStep({ agent, messages: t3Input, turn: 3, step: 1 });
+    const req3 = await host.emitRequest(agent, {
+      provider: "gpt",
+      model: "gpt-6.2-sol",
+      tools,
+      messages: t3Input,
+    });
+    expect(JSON.stringify(pre3)).not.toContain("secret-opus-chain");
+    expect(JSON.stringify(pre3)).not.toContain("sig-opus-persist");
+    expect(JSON.stringify(req3.messages)).not.toContain("secret-opus-chain");
+    expect(JSON.stringify(req3.messages)).not.toContain("sig-opus-persist");
+  });
+
+  it("handles standalone mixed-family persistence, thinking-specific fallback reuse, and default thinkingSwitchBreaksCache=false parity", async () => {
+    const providerBodies: Array<Record<string, unknown>> = [];
+    let routeTurn = 0;
+    const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const target = typeof url === "string" ? url : url.toString();
+      if (target.endsWith("/v1/route")) {
+        routeTurn += 1;
+        const selected =
+          routeTurn === 1
+            ? { model: "claude-opus-5-5", thinking: "max", fb: [] }
+            : routeTurn <= 3
+              ? { model: "gpt-6.2-sol", thinking: null, fb: [] }
+              : {
+                  model: "claude-opus-5-5",
+                  thinking: "none",
+                  fb: [{ model_id: "claude-opus-5-5", thinking: "max" }],
+                };
+        return new Response(
+          JSON.stringify({
+            trace_id: `rt-sa-mix-${routeTurn}`,
+            session_id: "sess-sa-mix",
+            route_source: "sidecar_routed",
+            selected_model: selected.model,
+            thinking: selected.thinking,
+            fallback_chain: selected.fb,
+            policy_version: "v1",
+            bucket: "stable",
+            rollout_id: "r1",
+            decision_reason: "ok",
+            clef_called: true,
+            clef_probs: {},
+            classifier_cost_usd: 0.0001,
+            clef_latency_ms: 5,
+            local_latency_ms: 1,
+            cache_suppressed_downgrade: false,
+            cache_break: false,
+            expected_cost_usd: 0.01,
+            selected_expected_loss: 0.01,
+          }),
+          { status: 200 },
+        );
+      }
+      if (target.endsWith("/v1/telemetry")) {
+        return new Response(JSON.stringify({ status: "accepted", event_id: 1, trace_id: "ok" }), {
+          status: 202,
+        });
+      }
+      if (target.endsWith("/v1/messages")) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        providerBodies.push(body);
+        if (routeTurn === 4 && (body.thinking as { type?: string } | undefined)?.type === "disabled") {
+          return new Response("thinking disabled rejected", { status: 400 });
+        }
+        return new Response(
+          JSON.stringify({
+            content: [{ type: "text", text: "claude ok" }],
+            usage: { input_tokens: 50, output_tokens: 10 },
+          }),
+          { status: 200 },
+        );
+      }
+      if (target.endsWith("/v1/chat/completions")) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        providerBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: "gpt ok" } }],
+            usage: { prompt_tokens: 50, completion_tokens: 10 },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    expect(isCacheCompatible(claudeOpusMaxSpec, claudeOpusNoneSpec)).toBe(true);
+    const fbParity = await executeWithFallbackChain(
+      [claudeOpusNoneSpec],
+      async () => ({
+        text: "ok",
+        inputTokens: 100,
+        cachedTokens: 90,
+        outputTokens: 10,
+        costUsd: 0.001,
+      }),
+      { previousSpec: claudeOpusMaxSpec },
+    );
+    expect(fbParity.cacheBreakCount).toBe(0);
+
+    const plugin = createAdaptiveRouterPlugin({
+      config: sampleConfig,
+      sidecarUrl: "http://127.0.0.1:18790",
+      fetchImpl: mockFetch,
+      stripThinkingOnAnthropicDisable: true,
+    });
+
+    const t1History: ConversationMessage[] = [{ role: "user", content: [{ type: "text", text: "Step 1" }] }];
+    await plugin.executeTurnStandalone({
+      sessionId: "sess-sa-mix",
+      requestText: "Step 1",
+      messages: t1History,
+    });
+
+    const mixedHistory: ConversationMessage[] = [
+      ...t1History,
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "sa-secret-think", signature: "sa-sig-1" },
+          { type: "text", text: "Done 1" },
+        ],
+      },
+      { role: "user", content: [{ type: "text", text: "Step 2" }] },
+    ];
+    // Turn 2 & Turn 3 both target gpt-6.2-sol -> neither may leak sa-secret-think / sa-sig-1!
+    const t2Out = await plugin.executeTurnStandalone({
+      sessionId: "sess-sa-mix",
+      requestText: "Step 2",
+      messages: mixedHistory,
+    });
+    const t3Out = await plugin.executeTurnStandalone({
+      sessionId: "sess-sa-mix",
+      requestText: "Step 3",
+      messages: mixedHistory,
+    });
+    expect(JSON.stringify(t2Out.sanitizedMessages)).not.toContain("sa-sig-1");
+    expect(JSON.stringify(t3Out.sanitizedMessages)).not.toContain("sa-sig-1");
+    expect(JSON.stringify(providerBodies[1])).not.toContain("sa-sig-1");
+    expect(JSON.stringify(providerBodies[2])).not.toContain("sa-sig-1");
+
+    // Turn 4: claude:none fails 400 -> escalates to claude:max -> fallback must recompute messages for :max!
+    const t4Plugin = createAdaptiveRouterPlugin({
+      config: sampleConfig,
+      sidecarUrl: "http://127.0.0.1:18790",
+      fetchImpl: mockFetch,
+      stripThinkingOnAnthropicDisable: true,
+    });
+    const claudeOnlyHistory: ConversationMessage[] = [
+      { role: "user", content: [{ type: "text", text: "Q1" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "valid-signed", signature: "sig-keep-on-max" },
+          { type: "text", text: "A1" },
+        ],
+      },
+      { role: "user", content: [{ type: "text", text: "Q2" }] },
+    ];
+    routeTurn = 3; // next route call is #4 -> claude:none -> fallback claude:max
+    const bodiesBeforeT4 = providerBodies.length;
+    await t4Plugin.executeTurnStandalone({
+      sessionId: "sess-fb-think",
+      requestText: "Q2",
+      messages: claudeOnlyHistory,
+      maxRetries: 0,
+      baseBackoffMs: 0,
+    });
+    expect(JSON.stringify(providerBodies[bodiesBeforeT4])).not.toContain("sig-keep-on-max");
+    expect(JSON.stringify(providerBodies[bodiesBeforeT4 + 1])).toContain("sig-keep-on-max");
+  });
+
+  it("flushes interrupted turn telemetry without zombie pin resurrection and cleans up standalone exhaustion", async () => {
+    const persistPath = createTempPinPersistPath();
+    let routeCalls = 0;
+    const telemetrySent: Array<Record<string, unknown>> = [];
+    const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const target = typeof url === "string" ? url : url.toString();
+      if (target.endsWith("/v1/route")) {
+        routeCalls += 1;
+        return new Response(
+          JSON.stringify({
+            trace_id: `rt-int-${routeCalls}`,
+            session_id: "sess-int",
+            route_source: "sidecar_routed",
+            selected_model: routeCalls === 1 ? "deepseek-flash" : "gpt-6.2-sol",
+            thinking: null,
+            fallback_chain:
+              routeCalls >= 3 ? [{ model_id: "gpt-6.2-sol", thinking: null }] : [],
+            policy_version: "v1",
+            bucket: "stable",
+            rollout_id: "r1",
+            decision_reason: "test",
+            clef_called: true,
+            clef_probs: {},
+            classifier_cost_usd: 0.0001,
+            clef_latency_ms: 10,
+            local_latency_ms: 1,
+            cache_suppressed_downgrade: false,
+            cache_break: false,
+            expected_cost_usd: 0.01,
+            selected_expected_loss: 0.01,
+          }),
+          { status: 200 },
+        );
+      }
+      if (target.endsWith("/v1/telemetry")) {
+        telemetrySent.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return new Response(JSON.stringify({ status: "accepted", event_id: telemetrySent.length, trace_id: "ok" }), {
+          status: 202,
+        });
+      }
+      if (target.endsWith("/v1/chat/completions") || target.endsWith("/v1/messages")) {
+        return new Response("upstream error", { status: 503 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const plugin = createAdaptiveRouterPlugin({
+      config: sampleConfig,
+      persistTurnPinsPath: persistPath,
+      sidecarUrl: "http://127.0.0.1:18790",
+      fetchImpl: mockFetch,
+    });
+    const host = createMockHostHarness();
+    plugin.apply(host.ctx);
+    const { agent } = makeAgent("sess-int");
+
+    // Turn 1 starts and is interrupted (no onTurnStopping!)
+    await host.emitPreStep({
+      agent,
+      messages: [{ role: "user", visible: true, content: [{ type: "text", text: "Turn 1" }] }],
+      step: 1,
+    });
+    expect(plugin.turnPinStore.getPin("sess-int", "turn-1")?.modelId).toBe("deepseek-flash");
+
+    // Turn 2 starts -> must flush Turn 1 telemetry (interrupted: true) and remove Turn 1 pin before pinning Turn 2!
+    await host.emitPreStep({
+      agent,
+      messages: [{ role: "user", visible: true, content: [{ type: "text", text: "Turn 2" }] }],
+      step: 1,
+    });
+    await plugin.flushTelemetry();
+    expect(telemetrySent).toHaveLength(1);
+    expect(telemetrySent[0]?.trace_id).toBe("rt-int-1");
+    expect(telemetrySent[0]?.extra).toEqual({ interrupted: true });
+    expect(plugin.turnPinStore.getPin("sess-int", "turn-1")).toBeUndefined();
+    expect(plugin.turnPinStore.getPin("sess-int", "turn-2")?.modelId).toBe("gpt-6.2-sol");
+
+    // Completing Turn 2 clears Turn 2 and Turn 1 NEVER resurrects!
+    await host.emitTurnStopping(agent);
+    await plugin.flushTelemetry();
+    expect(telemetrySent).toHaveLength(2);
+    expect(plugin.turnPinStore.getActiveTurnPin("sess-int")).toBeUndefined();
+    expect(plugin.turnPinStore.getSessionPins("sess-int")).toEqual([]);
+
+    // Standalone exhaustion must emit failure telemetry and clear pin before rethrowing!
+    await expect(
+      plugin.executeTurnStandalone({
+        sessionId: "sess-exhaust",
+        turnId: "turn-ex",
+        requestText: "Will fail",
+        messages: [{ role: "user", visible: true, content: [{ type: "text", text: "Will fail" }] }],
+        maxRetries: 0,
+        baseBackoffMs: 0,
+      }),
+    ).rejects.toThrow(/HTTP 503/);
+    await plugin.flushTelemetry();
+    const exhaustEvent = telemetrySent[telemetrySent.length - 1]!;
+    expect(exhaustEvent.session_id).toBe("sess-exhaust");
+    expect(exhaustEvent.misroute_suspected).toBe(true);
+    expect(exhaustEvent.fallback_triggered).toBe(true);
+    expect(exhaustEvent.extra).toEqual({ exhausted: true });
+    expect(plugin.turnPinStore.getActiveTurnPin("sess-exhaust")).toBeUndefined();
+  });
+
+  it("suppresses cacheBreakCount after cacheTtlSec expiry and prices waste at target model cache_write rate", async () => {
+    let routeCalls = 0;
+    const telemetrySent: Array<Record<string, unknown>> = [];
+    const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const target = typeof url === "string" ? url : url.toString();
+      if (target.endsWith("/v1/route")) {
+        routeCalls += 1;
+        // Turn 1: deepseek-flash, Turn 2 (within TTL): claude-opus-5-5:max, Turn 3 (past TTL): deepseek-flash
+        const targetSpec =
+          routeCalls === 2
+            ? { model: "claude-opus-5-5", thinking: "max" }
+            : { model: "deepseek-flash", thinking: null };
+        return new Response(
+          JSON.stringify({
+            trace_id: `rt-ttl-${routeCalls}`,
+            session_id: "sess-ttl",
+            route_source: "sidecar_routed",
+            selected_model: targetSpec.model,
+            thinking: targetSpec.thinking,
+            fallback_chain: [],
+            policy_version: "v1",
+            bucket: "stable",
+            rollout_id: "r1",
+            decision_reason: "ttl_test",
+            clef_called: true,
+            clef_probs: {},
+            classifier_cost_usd: 0.0001,
+            clef_latency_ms: 10,
+            local_latency_ms: 1,
+            cache_suppressed_downgrade: false,
+            cache_break: false,
+            expected_cost_usd: 0.01,
+            selected_expected_loss: 0.01,
+          }),
+          { status: 200 },
+        );
+      }
+      if (target.endsWith("/v1/telemetry")) {
+        telemetrySent.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return new Response(JSON.stringify({ status: "accepted", event_id: telemetrySent.length, trace_id: "ok" }), {
+          status: 202,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    let clockMs = 1700000000000;
+    const plugin = createAdaptiveRouterPlugin({
+      config: sampleConfig,
+      sidecarUrl: "http://127.0.0.1:18790",
+      fetchImpl: mockFetch,
+      cacheTtlSec: 300,
+      nowFn: () => clockMs,
+    });
+    const host = createMockHostHarness();
+    plugin.apply(host.ctx);
+    const { agent } = makeAgent("sess-ttl");
+
+    // Turn 1: deepseek-flash with 10,000 tokens
+    await host.emitPreStep({
+      agent,
+      messages: [{ role: "user", visible: true, content: [{ type: "text", text: "Turn 1" }] }],
+      turn: 1,
+      step: 1,
+    });
+    host.emitSessionEvent(agent.session, {
+      type: "assistant/message",
+      data: {
+        message: {
+          role: "assistant",
+          source: { kind: "assistant", provider: "deepseek", model: "deepseek-flash" },
+          content: [{ type: "text", text: "DS reply" }],
+        },
+        usage: { inputTokens: 10_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 50 },
+      },
+    });
+    await host.emitTurnStopping(agent);
+
+    // Turn 2: inside TTL (+60s <= 300s), switches deepseek-flash -> claude-opus-5-5:max
+    clockMs += 60_000;
+    await host.emitPreStep({
+      agent,
+      messages: [{ role: "user", visible: true, content: [{ type: "text", text: "Turn 2" }] }],
+      turn: 2,
+      step: 1,
+    });
+    host.emitSessionEvent(agent.session, {
+      type: "assistant/message",
+      data: {
+        message: {
+          role: "assistant",
+          source: { kind: "assistant", provider: "claude", model: "claude-opus-5-5" },
+          content: [{ type: "text", text: "Opus reply" }],
+        },
+        usage: { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 10_000, outputTokens: 50 },
+      },
+    });
+    await host.emitTurnStopping(agent);
+
+    // Turn 3: idle > cacheTtlSec (+301s > 300s), switches claude-opus-5-5 -> deepseek-flash -> cacheBreakCount MUST be 0!
+    clockMs += 301_000;
+    await host.emitPreStep({
+      agent,
+      messages: [{ role: "user", visible: true, content: [{ type: "text", text: "Turn 3" }] }],
+      turn: 3,
+      step: 1,
+    });
+    host.emitSessionEvent(agent.session, {
+      type: "assistant/message",
+      data: {
+        message: {
+          role: "assistant",
+          source: { kind: "assistant", provider: "deepseek", model: "deepseek-flash" },
+          content: [{ type: "text", text: "DS reply 2" }],
+        },
+        usage: { inputTokens: 10_200, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 50 },
+      },
+    });
+    await host.emitTurnStopping(agent);
+
+    await plugin.flushTelemetry();
+    expect(telemetrySent[1]?.cache_break_count).toBe(1);
+    // Priced at claude-opus-5-5 cache_write ($6.25/1M * 10,000 = $0.0625), NOT deepseek ($0.0015)!
+    expect(telemetrySent[1]?.cache_break_wasted_usd).toBeCloseTo(0.0625, 6);
+    expect(telemetrySent[2]?.cache_break_count).toBe(0);
+    expect(telemetrySent[2]?.cache_break_wasted_usd).toBe(0);
+  });
+
+  it("maintains recentVisibleMessages rolling window across real DSH single-message pre-step turns", async () => {
+    const routeBodies: Array<Record<string, unknown>> = [];
+    const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const target = typeof url === "string" ? url : url.toString();
+      if (target.endsWith("/v1/route")) {
+        routeBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            trace_id: `rt-win-${routeBodies.length}`,
+            session_id: "sess-win",
+            route_source: "sidecar_routed",
+            selected_model: "deepseek-flash",
+            thinking: null,
+            fallback_chain: [],
+            policy_version: "v1",
+            bucket: "stable",
+            rollout_id: "r1",
+            decision_reason: "ok",
+            clef_called: true,
+            clef_probs: {},
+            classifier_cost_usd: 0.0001,
+            clef_latency_ms: 10,
+            local_latency_ms: 1,
+            cache_suppressed_downgrade: false,
+            cache_break: false,
+            expected_cost_usd: 0.01,
+            selected_expected_loss: 0.01,
+          }),
+          { status: 200 },
+        );
+      }
+      if (target.endsWith("/v1/telemetry")) {
+        return new Response(JSON.stringify({ status: "accepted", event_id: 1, trace_id: "ok" }), {
+          status: 202,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const plugin = createAdaptiveRouterPlugin({
+      config: sampleConfig,
+      sidecarUrl: "http://127.0.0.1:18790",
+      fetchImpl: mockFetch,
+    });
+    const host = createMockHostHarness();
+    plugin.apply(host.ctx);
+    const { agent } = makeAgent("sess-win");
+
+    // Turn 1: DSH passes ONLY the current Turn 1 UserMessage
+    await host.emitPreStep({
+      agent,
+      messages: [{ role: "user", visible: true, content: [{ type: "text", text: "Turn 1 user prompt" }] }],
+      turn: 1,
+      step: 1,
+    });
+    expect(routeBodies[0]?.last_two_visible_messages).toEqual([]);
+
+    // Assistant emits thinking + tool_use + pure text via session/event -> only pure text enters rolling window!
+    host.emitSessionEvent(agent.session, {
+      type: "assistant/message",
+      data: {
+        message: {
+          role: "assistant",
+          source: { kind: "assistant", provider: "deepseek", model: "deepseek-flash" },
+          content: [
+            { type: "thinking", thinking: "HIDDEN_THOUGHT" },
+            { type: "tool_use", id: "t1", name: "ls", input: { dir: "." } },
+            { type: "text", text: "Turn 1 assistant reply" },
+          ],
+        },
+        usage: { inputTokens: 100, outputTokens: 20 },
+      },
+    });
+    // Subagent with delegationDepth > 0 even if origin !== "subagent" must be ignored!
+    const { agent: nestedSub } = makeAgent("sess-win", "user", 1);
+    host.emitSessionEvent(nestedSub.session, {
+      type: "assistant/message",
+      data: {
+        message: {
+          role: "assistant",
+          source: { kind: "assistant", provider: "deepseek", model: "deepseek-flash" },
+          content: [{ type: "text", text: "SUBAGENT_SHOULD_NOT_LEAK" }],
+        },
+        usage: { inputTokens: 999, outputTokens: 99 },
+      },
+    });
+    await host.emitTurnStopping(agent);
+
+    // Turn 2: DSH passes ONLY the current Turn 2 UserMessage -> sidecar must receive Turn 1 user + assistant!
+    await host.emitPreStep({
+      agent,
+      messages: [{ role: "user", visible: true, content: [{ type: "text", text: "Turn 2 user prompt" }] }],
+      turn: 2,
+      step: 1,
+    });
+    expect(routeBodies[1]?.request_text).toBe("Turn 2 user prompt");
+    expect(routeBodies[1]?.last_two_visible_messages).toEqual([
+      "Turn 1 user prompt",
+      "Turn 1 assistant reply",
+    ]);
+  });
+
+  it("aborts immediately on AbortError/AbortSignal without retries, preserves tool_call_id for array tool blocks, and normalizes blank sidecarUrl", async () => {
+    // 1. formatOpenAiMessages preserves tool_call_id & normalizes tool_output when content is text block array
+    const payload = buildProviderPayload(deepseekSpec, [
+      { role: "user", content: "Run tools" },
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          { id: "call-arr-1", type: "function", function: { name: "bash", arguments: "{}" } },
+          { id: "call-arr-2", type: "function", function: { name: "ls", arguments: "{}" } },
+        ],
+      },
+      {
+        role: "tool",
+        tool_call_id: "call-arr-1",
+        content: [{ type: "text", text: "line 1" }, { type: "text", text: "line 2" }],
+      },
+      {
+        role: "tool_output",
+        tool_call_id: "call-arr-2",
+        content: [{ type: "text", text: "done" }],
+      },
+    ]);
+    const oaiMsgs = payload.body.messages as Array<Record<string, unknown>>;
+    expect(oaiMsgs[2]).toEqual({
+      role: "tool",
+      tool_call_id: "call-arr-1",
+      content: "line 1\nline 2",
+    });
+    expect(oaiMsgs[3]).toEqual({
+      role: "tool",
+      tool_call_id: "call-arr-2",
+      content: "done",
+    });
+
+    // 2. executeWithFallbackChain immediately aborts on AbortError & AbortSignal with 0 retries / 0 escalation
+    let runnerCalls = 0;
+    const controller = new AbortController();
+    await expect(
+      executeWithFallbackChain(
+        [deepseekSpec, claudeOpusMaxSpec],
+        async () => {
+          runnerCalls += 1;
+          controller.abort();
+          throw new DOMException("Aborted by user", "AbortError");
+        },
+        { maxRetries: 2, baseBackoffMs: 1, signal: controller.signal },
+      ),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(runnerCalls).toBe(1);
+
+    // 3. Standalone AbortSignal + blank sidecarUrl normalization + unread response.body.cancel()
+    const requestedUrls: string[] = [];
+    let cancelledBodies = 0;
+    let standaloneProviderCalls = 0;
+    const mockFetch = (async (url: string | URL | Request) => {
+      const target = typeof url === "string" ? url : url.toString();
+      requestedUrls.push(target);
+      if (target.endsWith("/v1/route")) {
+        const res = new Response("bad gateway", { status: 502 });
+        if (res.body) {
+          const origCancel = res.body.cancel.bind(res.body);
+          res.body.cancel = async () => {
+            cancelledBodies += 1;
+            return origCancel();
+          };
+        }
+        return res;
+      }
+      if (target.endsWith("/v1/telemetry")) {
+        const res = new Response(JSON.stringify({ status: "accepted", event_id: 1, trace_id: "ok" }), {
+          status: 202,
+        });
+        if (res.body) {
+          const origCancel = res.body.cancel.bind(res.body);
+          res.body.cancel = async () => {
+            cancelledBodies += 1;
+            return origCancel();
+          };
+        }
+        return res;
+      }
+      standaloneProviderCalls += 1;
+      throw new DOMException("Request aborted", "AbortError");
+    }) as typeof fetch;
+
+    const plugin = createAdaptiveRouterPlugin({
+      config: sampleConfig,
+      sidecarUrl: "   ",
+      fetchImpl: mockFetch,
+    });
+    const saController = new AbortController();
+    await expect(
+      plugin.executeTurnStandalone({
+        sessionId: "sess-abort",
+        turnId: "turn-abort",
+        requestText: "Abort me",
+        messages: [{ role: "user", visible: true, content: [{ type: "text", text: "Abort me" }] }],
+        maxRetries: 2,
+        baseBackoffMs: 1,
+        signal: saController.signal,
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(standaloneProviderCalls).toBe(1);
+    expect(plugin.turnPinStore.getActiveTurnPin("sess-abort")).toBeUndefined();
+
+    await plugin.flushTelemetry();
+    expect(requestedUrls[0]).toMatch(/^http:\/\/.+\/v1\/route$/);
+    expect(requestedUrls[1]).toBe("https://sudocode.run/v1/messages");
+    expect(requestedUrls[2]).toMatch(/^http:\/\/.+\/v1\/telemetry$/);
+    expect(cancelledBodies).toBeGreaterThanOrEqual(2);
   });
 });

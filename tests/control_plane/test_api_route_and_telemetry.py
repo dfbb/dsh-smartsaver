@@ -1071,3 +1071,64 @@ async def test_sticky_model_without_timestamp_defaults_to_cold_and_seam_polish(
             selected_model="deepseek-flash",
             execution_cost_usd=float("inf"),
         )
+
+
+def test_main_cli_thinking_switch_breaks_cache_env_override_and_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from control_plane.api import app as app_module
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(_SAMPLE_CONFIG_YAML, encoding="utf-8")
+    registry_dir = tmp_path / "registry"
+    bundle_dir = _build_synthetic_bundle(registry_dir / "v1", policy_version="v1", n_questions=9)
+    policy_doc = json.loads((bundle_dir / "routing_policy.json").read_text(encoding="utf-8"))
+    policy_doc["cache_control_config"]["thinking_switch_breaks_cache"] = True
+    q_sha = policy_doc["questions_sha256"]
+    model_bytes = (bundle_dir / "model.joblib").read_bytes()
+    new_sha = compute_bundle_sha256(policy_doc, q_sha, model_bytes)
+    policy_doc["bundle_sha256"] = new_sha
+    (bundle_dir / "routing_policy.json").write_text(json.dumps(policy_doc), encoding="utf-8")
+    mf_doc = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
+    mf_doc["bundle_sha256"] = new_sha
+    (bundle_dir / "manifest.json").write_text(json.dumps(mf_doc), encoding="utf-8")
+
+    db_path = tmp_path / "cli_cache_cfg.sqlite"
+    monkeypatch.setenv("DEEPSEEK_TOKEN", "ds")
+    monkeypatch.setenv("CLAUDE_TOKEN", "cl")
+    monkeypatch.setenv("GPT_TOKEN", "gp")
+    monkeypatch.setenv("CLOUDFLARE_TOKEN", "cf")
+    monkeypatch.setenv("CLOUDFLARE_AI_URL", "https://cf.example/ai/run/")
+
+    observed: list[bool] = []
+
+    def _fake_run(app_obj: Any, *, host: str, port: int, log_level: str) -> None:
+        observed.append(app_obj.state.engines["v1"].cache_cfg.thinking_switch_breaks_cache)
+        app_obj.state.store.close()
+
+    monkeypatch.setattr(app_module.uvicorn, "run", _fake_run)
+
+    for raw_env, expected in [
+        (None, False),
+        ("", False),
+        ("0", False),
+        ("false", False),
+        ("1", True),
+        ("true", True),
+    ]:
+        if raw_env is None:
+            monkeypatch.delenv("DSH_SMARTSAVER_THINKING_SWITCH_BREAKS_CACHE", raising=False)
+        else:
+            monkeypatch.setenv("DSH_SMARTSAVER_THINKING_SWITCH_BREAKS_CACHE", raw_env)
+        app_module.main(
+            [
+                "--config",
+                str(cfg_path),
+                "--registry",
+                str(registry_dir),
+                "--db",
+                str(db_path),
+            ]
+        )
+        assert observed[-1] is expected
+

@@ -5,7 +5,7 @@ import type { PinnedModelSpec, RouteSource } from "../types/routing.js";
 
 /** Default local Control Plane sidecar base URL. */
 export const DEFAULT_SIDECAR_URL =
-  process.env.DSH_SMARTSAVER_URL ?? "http://127.0.0.1:18790";
+  process.env.DSH_SMARTSAVER_URL?.trim() || "http://127.0.0.1:18790";
 
 /** Default strict wall-clock timeout for `/v1/route` calls in milliseconds. */
 export const DEFAULT_SIDECAR_TIMEOUT_MS = 1500;
@@ -275,7 +275,10 @@ export class SidecarClient {
   private readonly fetchImpl: typeof fetch;
 
   constructor(baseUrl: string = DEFAULT_SIDECAR_URL, options: SidecarClientOptions = {}) {
-    const normalizedBase = baseUrl.trim().replace(/\/+$/, "") || DEFAULT_SIDECAR_URL;
+    const trimmedBase = baseUrl.trim();
+    const normalizedBase =
+      (trimmedBase || DEFAULT_SIDECAR_URL).trim().replace(/\/+$/, "") ||
+      "http://127.0.0.1:18790";
     this.routeUrl = `${normalizedBase}/v1/route`;
     const candidateTimeout = options.timeoutMs ?? DEFAULT_SIDECAR_TIMEOUT_MS;
     this.timeoutMs =
@@ -307,6 +310,7 @@ export class SidecarClient {
         signal: controller.signal,
       });
       if (!response.ok) {
+        void response.body?.cancel?.().catch(() => undefined);
         return buildFallbackResponse(strongAnchor, `sidecar_fallback_http_${response.status}`);
       }
       let json: unknown;

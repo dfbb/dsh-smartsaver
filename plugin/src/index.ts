@@ -333,6 +333,10 @@ interface SessionRuntimeState {
   lastCompletedSpec: ExecutionModelSpec | null;
   lastActivityAtMs: number | null;
   lastPrefixTokens: number;
+  seenFamilies: Set<string>;
+  hadAnthropicDisableStrip: boolean;
+  recentVisibleMessages: string[];
+  lastUserPromptTurnId?: string;
   activeTurn?: ActiveTurnState;
 }
 
@@ -615,16 +619,83 @@ function buildPinnedFallbackSpecs(chain: readonly ExecutionModelSpec[]): PinnedM
   }));
 }
 
+function getModelFamilyKey(
+  spec: Pick<ExecutionModelSpec, "modelFamily" | "llmType">,
+): string {
+  return `${spec.modelFamily}:${spec.llmType}`;
+}
+
+function needsCrossFamilySanitization(
+  st: SessionRuntimeState | undefined,
+  toSpec: Pick<ExecutionModelSpec, "modelFamily" | "llmType">,
+): boolean {
+  if (!st) return false;
+  if (st.hadAnthropicDisableStrip) return true;
+  const targetKey = getModelFamilyKey(toSpec);
+  for (const seenKey of st.seenFamilies) {
+    if (seenKey !== targetKey) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function appendRecentVisibleMessage(st: SessionRuntimeState, rawText: string): void {
+  const trimmed = rawText.trim();
+  if (!trimmed) return;
+  st.recentVisibleMessages.push(trimmed);
+  if (st.recentVisibleMessages.length > 2) {
+    st.recentVisibleMessages.splice(0, st.recentVisibleMessages.length - 2);
+  }
+}
+
+function extractPureAssistantVisibleText(msg: DshMessage | SessionMessage): string {
+  if (!isPlainRecord(msg)) return "";
+  if (msg.visible === false || (msg as SessionMessage).hidden === true) return "";
+  const role = typeof msg.role === "string" ? msg.role.trim().toLowerCase() : "";
+  if (role && EXCLUDED_PACKET_ROLES.has(role)) return "";
+  if (messageHasAttachment(msg)) return "";
+
+  if (Array.isArray(msg.content)) {
+    const parts: string[] = [];
+    for (const block of msg.content) {
+      if (isPlainRecord(block) && block.type === "text" && typeof block.text === "string") {
+        const trimmed = block.text.trim();
+        if (trimmed) parts.push(trimmed);
+      }
+    }
+    return parts.join("\n").trim();
+  }
+  if (typeof msg.content === "string") {
+    return msg.content.trim();
+  }
+  return "";
+}
+
+function isSessionCacheWithinTtl(
+  st: SessionRuntimeState,
+  nowMs: number,
+  cacheTtlSec: number,
+): boolean {
+  return (
+    st.lastActivityAtMs !== null &&
+    cacheTtlSec > 0 &&
+    (nowMs - st.lastActivityAtMs) / 1000 <= cacheTtlSec &&
+    st.lastPrefixTokens > 0
+  );
+}
+
 function estimateCacheBreakWaste(
-  prevSpec: ExecutionModelSpec,
+  targetSpec: ExecutionModelSpec,
   cacheWriteTokens: number,
   fallbackPrefixTokens: number,
   pricingTable: Readonly<Record<string, ModelPricingEntry>>,
 ): number {
-  const pricing = pricingTable[prevSpec.modelId];
+  const pricing = pricingTable[targetSpec.modelId];
   if (!pricing) return 0;
   const isAnthropic =
-    prevSpec.llmType === "anthropic_message" || prevSpec.modelId.toLowerCase().startsWith("claude");
+    targetSpec.llmType === "anthropic_message" ||
+    targetSpec.modelId.toLowerCase().startsWith("claude");
   const cacheWritePrice = pricing.cache_write ?? (isAnthropic ? pricing.in * 1.25 : pricing.in);
   const tokensLost = cacheWriteTokens > 0 ? cacheWriteTokens : fallbackPrefixTokens;
   return (Math.max(0, tokensLost) * cacheWritePrice) / 1_000_000;
@@ -635,13 +706,17 @@ function sanitizeCallMessages(
   fromSpec: ModelTransitionSpec | null,
   toSpec: ModelTransitionSpec,
   stripThinkingOnAnthropicDisable: boolean,
+  forceSanitize: boolean = false,
 ): readonly DshMessage[] | undefined {
   if (!messages) return undefined;
   return sanitizeForModelTransition(
     messages as ConversationMessage[],
     fromSpec,
     toSpec,
-    { stripThinkingOnAnthropicDisable },
+    {
+      stripThinkingOnAnthropicDisable,
+      ...(forceSanitize ? { forceSanitize: true } : {}),
+    },
   ) as unknown as readonly DshMessage[];
 }
 
@@ -685,6 +760,7 @@ function makeWireConfigForSpec(
   prevSpec: ModelTransitionSpec | null,
   thinkingBudgetTokens: number,
   stripThinkingOnAnthropicDisable: boolean,
+  forceSanitize: boolean = false,
 ): DshLlmCallConfig {
   const wire: DshLlmCallConfig = {
     ...incoming,
@@ -699,6 +775,7 @@ function makeWireConfigForSpec(
       prevSpec,
       spec,
       stripThinkingOnAnthropicDisable,
+      forceSanitize,
     );
   }
 
@@ -732,13 +809,17 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
       opts.configPath ?? resolve(process.cwd(), "docs/config.yaml"),
       opts.env,
     );
-  const sidecarBaseUrl = (opts.sidecarUrl ?? DEFAULT_SIDECAR_URL).trim().replace(/\/+$/, "");
+  const rawSidecarUrl = (opts.sidecarUrl ?? "").trim();
+  const sidecarBaseUrl =
+    (rawSidecarUrl || DEFAULT_SIDECAR_URL).trim().replace(/\/+$/, "") ||
+    "http://127.0.0.1:18790";
   const sidecarClient = new SidecarClient(sidecarBaseUrl, {
     timeoutMs: opts.sidecarTimeoutMs ?? DEFAULT_SIDECAR_TIMEOUT_MS,
     ...(opts.fetchImpl !== undefined ? { fetchImpl: opts.fetchImpl } : {}),
   });
+  const rawTelemetryUrl = (opts.telemetryEndpointUrl ?? "").trim();
   const telemetryQueue = new TelemetryRingQueue(
-    opts.telemetryEndpointUrl ?? `${sidecarBaseUrl}/v1/telemetry`,
+    rawTelemetryUrl || `${sidecarBaseUrl}/v1/telemetry`,
     opts.telemetryMaxItems ?? DEFAULT_TELEMETRY_MAX_ITEMS,
     opts.fetchImpl ?? fetch,
     { timeoutMs: opts.telemetryTimeoutMs ?? DEFAULT_TELEMETRY_TIMEOUT_MS },
@@ -777,10 +858,30 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
         lastCompletedSpec: null,
         lastActivityAtMs: null,
         lastPrefixTokens: 0,
+        seenFamilies: new Set<string>(),
+        hadAnthropicDisableStrip: false,
+        recentVisibleMessages: [],
       };
       sessions.set(sessionId, st);
     }
     return st;
+  };
+
+  const recordCompletionPurity = (
+    st: SessionRuntimeState,
+    spec: ExecutionModelSpec,
+    prevSpec: ExecutionModelSpec | null,
+  ): void => {
+    st.seenFamilies.add(getModelFamilyKey(spec));
+    if (
+      stripThinkingOnAnthropicDisable &&
+      spec.llmType === "anthropic_message" &&
+      spec.thinking === "none" &&
+      prevSpec?.llmType === "anthropic_message" &&
+      prevSpec.thinking === "max"
+    ) {
+      st.hadAnthropicDisableStrip = true;
+    }
   };
 
   const resolveActiveSpec = (sessionId: string): ExecutionModelSpec | undefined => {
@@ -824,6 +925,7 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
     loadedSkillPrefix: string;
     explicitRequestText?: string;
     explicitHasAttachment?: boolean;
+    scopedInputs?: ReturnType<typeof extractCurrentTurnPacketInputs>;
   }): Promise<{
     selectedSpec: ExecutionModelSpec;
     activeTurn: ActiveTurnState;
@@ -952,12 +1054,20 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
       routeSource = "manual_override";
       policyVersion = "manual";
     } else {
-      const scoped = extractCurrentTurnPacketInputs(params.messages);
+      const scoped = params.scopedInputs ?? extractCurrentTurnPacketInputs(params.messages);
       const requestText = params.explicitRequestText ?? scoped.requestText;
       const hasAttachment = params.explicitHasAttachment ?? scoped.hasCurrentAttachment;
+      const priorMessages: SessionMessage[] =
+        scoped.priorVisibleMessages.length > 0
+          ? scoped.priorVisibleMessages
+          : st.recentVisibleMessages.slice(-2).map((text) => ({
+              role: "user",
+              visible: true,
+              text,
+            }));
       const packetRes = buildRoutingPacket({
         requestText,
-        messages: scoped.priorVisibleMessages,
+        messages: priorMessages,
         loadedSkillPrefix: params.loadedSkillPrefix,
         hasAttachment,
         maxPacketTokens,
@@ -1055,7 +1165,9 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
           resolveSpecByKey(config, modelId, hintedThinking) ??
           config.strongAnchor;
 
+    const nowMs = nowFn();
     const prevSpec = st.lastCompletedSpec;
+    const withinCacheTtl = isSessionCacheWithinTtl(st, nowMs, cacheTtlSec);
     const uncachedIn = Math.max(0, usage?.inputTokens ?? 0);
     const cacheRead = Math.max(0, usage?.cacheReadTokens ?? 0);
     const cacheWrite = Math.max(0, usage?.cacheWriteTokens ?? 0);
@@ -1076,18 +1188,23 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
 
     let stepCacheBreak = 0;
     let stepWastedUsd = 0;
-    if (prevSpec && !isCacheCompatible(prevSpec, actualSpec, thinkingSwitchBreaksCache)) {
+    if (
+      prevSpec &&
+      withinCacheTtl &&
+      !isCacheCompatible(prevSpec, actualSpec, thinkingSwitchBreaksCache)
+    ) {
       stepCacheBreak = 1;
       stepWastedUsd = estimateCacheBreakWaste(
-        prevSpec,
+        actualSpec,
         cacheWrite,
-        st.lastPrefixTokens || totalIn,
+        st.lastPrefixTokens,
         pricingTable,
       );
     }
 
+    recordCompletionPurity(st, actualSpec, prevSpec);
     st.lastCompletedSpec = actualSpec;
-    st.lastActivityAtMs = nowFn();
+    st.lastActivityAtMs = nowMs;
     if (totalIn > 0) {
       st.lastPrefixTokens = totalIn;
     }
@@ -1105,7 +1222,10 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
     return actualSpec;
   };
 
-  const emitTurnTelemetryOnce = (sessionId: string): void => {
+  const emitTurnTelemetryOnce = (
+    sessionId: string,
+    extraOpts?: { interrupted?: boolean },
+  ): void => {
     const st = sessions.get(sessionId);
     const activeTurn = st?.activeTurn;
     if (!st || !activeTurn || activeTurn.emitted) {
@@ -1118,6 +1238,9 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
       activeTurn.activeChain[activeTurn.attemptIndex] ??
       activeTurn.activeChain[0] ??
       config.strongAnchor;
+    if (!extraOpts?.interrupted) {
+      recordCompletionPurity(st, winningSpec, st.lastCompletedSpec);
+    }
     const cacheHitRatio =
       activeTurn.inputTokens > 0
         ? Math.max(0, Math.min(1, activeTurn.cachedTokens / activeTurn.inputTokens))
@@ -1149,9 +1272,25 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
       escalated: activeTurn.escalated,
       retryCount: activeTurn.retryCount,
       toolErrorCount: activeTurn.toolErrorCount,
+      ...(extraOpts?.interrupted ? { extra: { interrupted: true } } : {}),
       createdAt: nowFn() / 1000,
     });
     turnPinStore.clearTurn(sessionId, activeTurn.turnId);
+  };
+
+  const prepareNewTurnState = (
+    sessionId: string,
+    st: SessionRuntimeState,
+    nextTurnId: string,
+  ): void => {
+    if (st.activeTurn && !st.activeTurn.emitted && st.activeTurn.turnId !== nextTurnId) {
+      emitTurnTelemetryOnce(sessionId, { interrupted: true });
+    }
+    for (const pin of turnPinStore.getSessionPins(sessionId)) {
+      if (pin.turnId !== nextTurnId) {
+        turnPinStore.clearTurn(sessionId, pin.turnId);
+      }
+    }
   };
 
   const hooks: DshPluginHooks = {
@@ -1173,6 +1312,7 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
           st.turnSeq += 1;
           turnId = `turn-${st.turnSeq}`;
         }
+        prepareNewTurnState(sessionId, st, turnId);
       } else {
         const activePin = turnPinStore.getActiveTurnPin(sessionId);
         turnId =
@@ -1182,12 +1322,16 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
       }
 
       const prevSpec = st.lastCompletedSpec;
+      const scopedInputs = isNewUserTurn
+        ? extractCurrentTurnPacketInputs(payload.messages)
+        : undefined;
       const { selectedSpec } = await startOrReuseTurnPin({
         sessionId,
         turnId,
         isNewUserTurn,
         messages: payload.messages,
         loadedSkillPrefix: opts.getLoadedSkillPrefix?.(payload.agent) ?? "",
+        ...(scopedInputs ? { scopedInputs } : {}),
       });
 
       if (payload.agent.model?.select) {
@@ -1205,11 +1349,25 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
         return decision;
       }
 
+      if (
+        isNewUserTurn &&
+        scopedInputs &&
+        !scopedInputs.hasCurrentAttachment &&
+        st.lastUserPromptTurnId !== turnId
+      ) {
+        st.lastUserPromptTurnId = turnId;
+        appendRecentVisibleMessage(st, scopedInputs.requestText);
+      }
+
+      const forceSanitize = needsCrossFamilySanitization(st, selectedSpec);
       const sanitized = sanitizeForModelTransition(
         decision.messages as ConversationMessage[],
         prevSpec,
         selectedSpec,
-        { stripThinkingOnAnthropicDisable },
+        {
+          stripThinkingOnAnthropicDisable,
+          ...(forceSanitize ? { forceSanitize: true } : {}),
+        },
       );
       if (sanitized === (decision.messages as readonly ConversationMessage[])) {
         return decision;
@@ -1238,6 +1396,7 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
         st?.lastCompletedSpec ?? null,
         thinkingBudgetTokens,
         stripThinkingOnAnthropicDisable,
+        needsCrossFamilySanitization(st, activeSpec),
       );
     },
 
@@ -1396,13 +1555,15 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
     // agent/turn-stopping emits the consolidated turn TelemetryPayload once.
     disposers.push(
       ctx.on("session/event", (session, event) => {
-        if (session.header.origin === "subagent") return;
+        if (session.header?.origin === "subagent" || (session.header?.delegationDepth ?? 0) > 0) {
+          return;
+        }
         if (event.type !== "assistant/message") return;
 
         const data = (event as {
           type: "assistant/message";
           data: {
-            message: { source: { provider: string; model: string } };
+            message: DshMessage & { source: { provider: string; model: string } };
             usage?: DshTokenUsage;
           };
         }).data;
@@ -1412,6 +1573,11 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
           data.message.source.model,
           data.usage,
         );
+        const st = ensureSession(session.id);
+        const assistantVisibleText = extractPureAssistantVisibleText(data.message);
+        if (assistantVisibleText) {
+          appendRecentVisibleMessage(st, assistantVisibleText);
+        }
         if (hooks.onUsageTelemetry && data.usage) {
           hooks.onUsageTelemetry(
             {
@@ -1505,14 +1671,35 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
     async executeTurnStandalone(params: StandaloneTurnParams): Promise<StandaloneTurnOutcome> {
       const st = ensureSession(params.sessionId);
       const isNewUserTurn = params.isNewUserTurn ?? true;
-      const turnId =
-        params.turnId ??
-        (isNewUserTurn
-          ? `turn-${(st.turnSeq += 1)}`
-          : turnPinStore.getActiveTurnPin(params.sessionId)?.turnId ??
-            `turn-${Math.max(1, st.turnSeq)}`);
+      let turnId: string;
+      if (params.turnId) {
+        turnId = params.turnId;
+        const match = /^turn-(\d+)$/.exec(turnId);
+        if (match) {
+          const parsedSeq = Number(match[1]);
+          if (Number.isSafeInteger(parsedSeq) && parsedSeq > st.turnSeq) {
+            st.turnSeq = parsedSeq;
+          }
+        }
+      } else if (isNewUserTurn) {
+        st.turnSeq += 1;
+        turnId = `turn-${st.turnSeq}`;
+      } else {
+        turnId =
+          turnPinStore.getActiveTurnPin(params.sessionId)?.turnId ??
+          `turn-${Math.max(1, st.turnSeq)}`;
+      }
+
+      if (isNewUserTurn) {
+        prepareNewTurnState(params.sessionId, st, turnId);
+      }
 
       const prevSpec = st.lastCompletedSpec;
+      const isWithinCacheTtl = isSessionCacheWithinTtl(st, nowFn(), cacheTtlSec);
+      const scopedInputs = isNewUserTurn
+        ? extractCurrentTurnPacketInputs(params.messages)
+        : undefined;
+
       const { selectedSpec, activeTurn } = await startOrReuseTurnPin({
         sessionId: params.sessionId,
         turnId,
@@ -1521,58 +1708,116 @@ export function createAdaptiveRouterPlugin(opts: PluginInitOptions = {}): DshPlu
         loadedSkillPrefix: params.loadedSkillPrefix ?? "",
         explicitRequestText: params.requestText,
         explicitHasAttachment: params.hasAttachment,
+        ...(scopedInputs ? { scopedInputs } : {}),
       });
 
+      const primaryForceSanitize = needsCrossFamilySanitization(st, selectedSpec);
       const sanitizedMessages = sanitizeForModelTransition(
         params.messages,
         prevSpec,
         selectedSpec,
-        { stripThinkingOnAnthropicDisable },
+        {
+          stripThinkingOnAnthropicDisable,
+          ...(primaryForceSanitize ? { forceSanitize: true } : {}),
+        },
       );
 
       const t0 = nowFn();
-      const outcome = await executeWithFallbackChain(
-        activeTurn.activeChain,
-        (spec) => {
-          const callMessages =
-            spec.modelFamily === selectedSpec.modelFamily && spec.llmType === selectedSpec.llmType
-              ? sanitizedMessages
-              : sanitizeForModelTransition(params.messages, prevSpec, spec, {
-                  stripThinkingOnAnthropicDisable,
-                });
-          return executeProviderRequest(spec, callMessages, params.tools ?? [], {
-            ...(params.system !== undefined ? { system: params.system } : {}),
-            ...(params.maxTokens !== undefined ? { maxTokens: params.maxTokens } : {}),
-            thinkingBudgetTokens,
-            ...(opts.fetchImpl !== undefined ? { fetchImpl: opts.fetchImpl } : {}),
+      let outcome: ExecutionOutcome;
+      try {
+        outcome = await executeWithFallbackChain(
+          activeTurn.activeChain,
+          (spec) => {
+            const specForceSanitize = needsCrossFamilySanitization(st, spec);
+            const callMessages =
+              spec.modelFamily === selectedSpec.modelFamily &&
+              spec.llmType === selectedSpec.llmType &&
+              spec.thinking === selectedSpec.thinking
+                ? sanitizedMessages
+                : sanitizeForModelTransition(params.messages, prevSpec, spec, {
+                    stripThinkingOnAnthropicDisable,
+                    ...(specForceSanitize ? { forceSanitize: true } : {}),
+                  });
+            return executeProviderRequest(spec, callMessages, params.tools ?? [], {
+              ...(params.system !== undefined ? { system: params.system } : {}),
+              ...(params.maxTokens !== undefined ? { maxTokens: params.maxTokens } : {}),
+              thinkingBudgetTokens,
+              ...(opts.fetchImpl !== undefined ? { fetchImpl: opts.fetchImpl } : {}),
+              ...(params.signal !== undefined ? { signal: params.signal } : {}),
+              pricingTable,
+            });
+          },
+          {
+            ...(params.maxRetries !== undefined ? { maxRetries: params.maxRetries } : {}),
+            ...(params.baseBackoffMs !== undefined ? { baseBackoffMs: params.baseBackoffMs } : {}),
+            ...(params.sleepFn !== undefined ? { sleepFn: params.sleepFn } : {}),
             ...(params.signal !== undefined ? { signal: params.signal } : {}),
-            pricingTable,
-          });
-        },
-        {
-          ...(params.maxRetries !== undefined ? { maxRetries: params.maxRetries } : {}),
-          ...(params.baseBackoffMs !== undefined ? { baseBackoffMs: params.baseBackoffMs } : {}),
-          ...(params.sleepFn !== undefined ? { sleepFn: params.sleepFn } : {}),
-          previousSpec: prevSpec,
-          thinkingSwitchBreaksCache,
-        },
-      );
+            previousSpec: isWithinCacheTtl ? prevSpec : null,
+            thinkingSwitchBreaksCache,
+          },
+        );
+      } catch (err) {
+        const failingSpec =
+          activeTurn.activeChain[activeTurn.attemptIndex] ??
+          activeTurn.activeChain[0] ??
+          selectedSpec;
+        activeTurn.emitted = true;
+        if (st.activeTurn === activeTurn) {
+          st.activeTurn = undefined;
+        }
+        telemetryQueue.enqueue({
+          traceId: activeTurn.traceId,
+          sessionId: params.sessionId,
+          policyVersion: activeTurn.policyVersion,
+          bucket: activeTurn.bucket,
+          routeSource: activeTurn.routeSource,
+          selectedModel: failingSpec.modelId,
+          thinking: failingSpec.thinking,
+          misrouteSuspected: true,
+          fallbackTriggered: true,
+          executionCostUsd: activeTurn.executionCostUsd,
+          classifierCostUsd: activeTurn.classifierCostUsd,
+          cacheHitRatio: null,
+          cacheBreakCount: 0,
+          cacheBreakWastedUsd: 0,
+          e2eLatencyMs: Math.max(0, nowFn() - t0),
+          clefError: activeTurn.clefError,
+          controlPlaneError: activeTurn.controlPlaneError,
+          escalated: activeTurn.activeChain.length > 1,
+          retryCount: activeTurn.retryCount,
+          extra: { exhausted: true },
+          createdAt: nowFn() / 1000,
+        });
+        turnPinStore.clearTurn(params.sessionId, turnId);
+        throw err;
+      }
 
       const wastedUsd =
-        outcome.cacheBreakCount > 0 && prevSpec
+        outcome.cacheBreakCount > 0 && prevSpec && isWithinCacheTtl
           ? estimateCacheBreakWaste(
-              prevSpec,
+              outcome.spec,
               outcome.cacheWriteTokens,
-              st.lastPrefixTokens || outcome.inputTokens,
+              st.lastPrefixTokens,
               pricingTable,
             )
           : 0;
 
+      recordCompletionPurity(st, outcome.spec, prevSpec);
       st.lastCompletedSpec = outcome.spec;
       st.lastActivityAtMs = nowFn();
       if (outcome.inputTokens > 0) {
         st.lastPrefixTokens = outcome.inputTokens;
       }
+      if (
+        isNewUserTurn &&
+        !params.hasAttachment &&
+        !scopedInputs?.hasCurrentAttachment &&
+        st.lastUserPromptTurnId !== turnId
+      ) {
+        st.lastUserPromptTurnId = turnId;
+        appendRecentVisibleMessage(st, params.requestText);
+      }
+      appendRecentVisibleMessage(st, outcome.text);
       activeTurn.emitted = true;
       st.activeTurn = undefined;
 

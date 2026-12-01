@@ -733,6 +733,22 @@ def create_app(
     return app
 
 
+def _parse_bool_env(raw: str | None, *, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return default
+    if cleaned in {"true", "1", "yes", "on"}:
+        return True
+    if cleaned in {"false", "0", "no", "off"}:
+        return False
+    raise ValueError(
+        f"Invalid boolean value {raw!r} for DSH_SMARTSAVER_THINKING_SWITCH_BREAKS_CACHE; "
+        "expected 'true'/'1' or 'false'/'0'"
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """CLI entrypoint for ``smartsaver-sidecar``."""
     parser = argparse.ArgumentParser(description="Run local dsh-smartsaver FastAPI sidecar.")
@@ -776,6 +792,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
 
+    thinking_switch_breaks_cache = _parse_bool_env(
+        os.environ.get("DSH_SMARTSAVER_THINKING_SWITCH_BREAKS_CACHE"),
+        default=False,
+    )
     config = load_config(args.config)
     app = create_app(
         config=config,
@@ -783,6 +803,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         db_path=args.db,
         pricing_path=args.pricing,
         max_packet_tokens=args.max_packet_tokens,
+        cache_cfg=CacheControlConfig(
+            thinking_switch_breaks_cache=thinking_switch_breaks_cache
+        ),
     )
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
