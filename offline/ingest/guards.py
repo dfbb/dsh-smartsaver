@@ -61,17 +61,50 @@ DISALLOWED_DOWNLOAD_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 
-_DISALLOWED_CONTENT_TYPES: tuple[str, ...] = (
-    "application/x-tar",
-    "application/gzip",
-    "application/x-gzip",
-    "application/zip",
-    "application/x-bzip2",
-    "application/x-xz",
-    "application/octet-stream",
+_DISALLOWED_CONTENT_TYPES: frozenset[str] = frozenset(
+    {
+        "application/x-tar",
+        "application/gzip",
+        "application/x-gzip",
+        "application/zip",
+        "application/x-bzip2",
+        "application/x-xz",
+        "application/octet-stream",
+        "application/pdf",
+    }
 )
 
+_DISALLOWED_CONTENT_PREFIXES: tuple[str, ...] = ("image/", "video/", "audio/")
+_HTML_CONTENT_TYPES: frozenset[str] = frozenset({"text/html", "application/xhtml+xml"})
+
 _CORPUS_FILENAME_RE = re.compile(r"(^|[._-])corpus([._-]|$)")
+
+
+def _validate_url_safety(url: str) -> tuple[str, str]:
+    """Check scheme/netloc and reject disallowed archives, containers, sandbox dirs, and corpora."""
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise DownloadGuardError(f"Invalid HTTP(S) URL: {url!r}")
+
+    url_path = parsed.path.lower()
+    basename = Path(url_path.rstrip("/")).name if url_path.strip("/") else ""
+
+    if any(url_path.endswith(ext) for ext in DISALLOWED_DOWNLOAD_EXTENSIONS):
+        raise DownloadGuardError(f"Disallowed archive/binary URL rejected: {url}")
+
+    if basename == "dockerfile" or basename.startswith("dockerfile.") or "docker-compose" in basename:
+        raise DownloadGuardError(f"Container definition file rejected: {url}")
+
+    if "/environment/" in url_path or "/solution/" in url_path or "/tests/" in url_path:
+        raise DownloadGuardError(f"Sandbox/environment asset path rejected: {url}")
+
+    if "trajectory" in basename:
+        raise DownloadGuardError(f"Trajectory dump rejected: {url}")
+
+    if _CORPUS_FILENAME_RE.search(basename):
+        raise DownloadGuardError(f"Retrieval corpus dump rejected: {url}")
+
+    return url_path, basename
 
 
 class DownloadGuardError(ValueError):
@@ -144,27 +177,7 @@ class DownloadGuard:
     ) -> Path:
         """Validate both remote URL target and local destination path before requesting."""
         dest_path = self._resolve_dest_path(dest_relpath)
-        parsed = urlparse(url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise DownloadGuardError(f"Invalid HTTP(S) URL: {url!r}")
-
-        url_path = parsed.path.lower()
-        basename = Path(url_path.rstrip("/")).name if url_path.strip("/") else ""
-
-        if any(url_path.endswith(ext) for ext in DISALLOWED_DOWNLOAD_EXTENSIONS):
-            raise DownloadGuardError(f"Disallowed archive/binary URL rejected: {url}")
-
-        if basename == "dockerfile" or basename.startswith("dockerfile.") or "docker-compose" in basename:
-            raise DownloadGuardError(f"Container definition file rejected: {url}")
-
-        if "/environment/" in url_path or "/solution/" in url_path or "/tests/" in url_path:
-            raise DownloadGuardError(f"Sandbox/environment asset path rejected: {url}")
-
-        if "trajectory" in basename:
-            raise DownloadGuardError(f"Trajectory dump rejected: {url}")
-
-        if _CORPUS_FILENAME_RE.search(basename):
-            raise DownloadGuardError(f"Retrieval corpus dump rejected: {url}")
+        _url_path, basename = _validate_url_safety(url)
 
         if not allow_api_endpoint and not allow_html_metadata:
             url_ext = Path(basename).suffix.lower()
@@ -203,6 +216,7 @@ class DownloadGuard:
                     method=method,
                     json_body=json_body,
                     headers=headers,
+                    allow_html_metadata=allow_html_metadata,
                 )
             except DownloadGuardError:
                 raise
@@ -239,13 +253,24 @@ class DownloadGuard:
         method: str,
         json_body: object | None,
         headers: Mapping[str, str] | None,
+        allow_html_metadata: bool = False,
     ) -> bytes:
         chunks: list[bytes] = []
         with self._client.stream(method, url, json=json_body, headers=headers) as resp:
             resp.raise_for_status()
+            final_url = str(resp.url)
+            _validate_url_safety(final_url)
+
             ctype = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-            if ctype in _DISALLOWED_CONTENT_TYPES:
-                raise DownloadGuardError(f"Disallowed binary/archive Content-Type {ctype!r} from {url}")
+            if ctype in _DISALLOWED_CONTENT_TYPES or ctype.startswith(_DISALLOWED_CONTENT_PREFIXES):
+                raise DownloadGuardError(
+                    f"Disallowed binary/media Content-Type {ctype!r} from {final_url}"
+                )
+            if not allow_html_metadata and ctype in _HTML_CONTENT_TYPES:
+                raise DownloadGuardError(
+                    f"Unexpected HTML Content-Type {ctype!r} from {final_url} "
+                    f"with allow_html_metadata=False"
+                )
 
             raw_len = resp.headers.get("content-length")
             if raw_len is not None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Iterable
 from datetime import datetime
@@ -9,6 +10,8 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+logger = logging.getLogger(__name__)
 
 FailureType = Literal["value_correct", "format_error", "timeout", "other"]
 CostSource = Literal["reported", "derived_from_tokens", "missing"]
@@ -175,19 +178,75 @@ class BenchmarkRow(BaseModel):
         return _require_non_empty(v, info.field_name)
 
 
+_MERGEABLE_TELEMETRY_FIELDS: tuple[str, ...] = (
+    "failure_type",
+    "input_tokens",
+    "output_tokens",
+    "cached_tokens",
+    "cost_usd",
+    "latency_sec",
+)
+
+
+def _merge_duplicate_record(
+    existing: NormalizedBenchmarkRecord,
+    candidate: NormalizedBenchmarkRecord,
+) -> NormalizedBenchmarkRecord:
+    """Resolve duplicate trial keys without silently dropping telemetry or conflicts."""
+    key = existing.dedup_key()
+    if existing.passed != candidate.passed:
+        raise ValueError(
+            f"Conflicting 'passed' verdict for duplicate trial {key}: "
+            f"{existing.passed!r} vs {candidate.passed!r}"
+        )
+
+    updates: dict[str, object] = {}
+    enriched_fields: list[str] = []
+    conflicting_fields: list[str] = []
+
+    for field_name in _MERGEABLE_TELEMETRY_FIELDS:
+        old_val = getattr(existing, field_name)
+        new_val = getattr(candidate, field_name)
+        if old_val is None and new_val is not None:
+            updates[field_name] = new_val
+            enriched_fields.append(field_name)
+        elif field_name == "failure_type" and new_val == "timeout" and old_val != "timeout":
+            updates[field_name] = "timeout"
+            conflicting_fields.append(f"{field_name}({old_val!r}->{new_val!r})")
+        elif old_val is not None and new_val is not None and old_val != new_val:
+            conflicting_fields.append(f"{field_name}({old_val!r} vs {new_val!r})")
+
+    if enriched_fields:
+        logger.warning(
+            "Enriched duplicate trial %s with missing telemetry fields from later record: %s",
+            key,
+            ", ".join(enriched_fields),
+        )
+    if conflicting_fields:
+        logger.warning(
+            "Duplicate trial %s has differing field values (%s)",
+            key,
+            "; ".join(conflicting_fields),
+        )
+
+    if not updates:
+        return existing
+    return NormalizedBenchmarkRecord.model_validate({**existing.model_dump(), **updates})
+
+
 def deduplicate_records(
     records: Iterable[NormalizedBenchmarkRecord],
 ) -> list[NormalizedBenchmarkRecord]:
     """Deduplicate records by (task_id, raw_model_id, harness, thinking, trial_id)."""
-    seen: set[tuple[str, str, str, str | None, str]] = set()
-    unique: list[NormalizedBenchmarkRecord] = []
+    by_key: dict[tuple[str, str, str, str | None, str], NormalizedBenchmarkRecord] = {}
     for rec in records:
         key = rec.dedup_key()
-        if key in seen:
-            continue
-        seen.add(key)
-        unique.append(rec)
-    return unique
+        existing = by_key.get(key)
+        if existing is None:
+            by_key[key] = rec
+        else:
+            by_key[key] = _merge_duplicate_record(existing, rec)
+    return list(by_key.values())
 
 
 def write_normalized_jsonl(

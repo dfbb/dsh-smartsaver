@@ -15,6 +15,7 @@ from offline.ingest.guards import DownloadGuard, DownloadGuardError
 from offline.ingest.schema import (
     BenchmarkRow,
     NormalizedBenchmarkRecord,
+    deduplicate_records,
     normalize_failure_type,
 )
 
@@ -153,11 +154,9 @@ def _write_source_specific_fixture(source: str, raw_dir: Path) -> None:
                         "finished_at": "2026-11-13T21:56:00+00:00",
                         "agent_execution_started_at": "2026-11-13T21:55:10+00:00",
                         "agent_execution_finished_at": "2026-11-13T21:55:50+00:00",
-                        "agent_config": {
-                            "name": "claude-code",
-                            "model_name": "anthropic/claude-opus-5-5",
-                            "kwargs": {"reasoning_effort": "max"},
-                        },
+                        "agent_name": "claude-code",
+                        "agent_model": "anthropic/claude-opus-5-5",
+                        "agent_kwargs": {"reasoning_effort": "max"},
                         "trial_model": [
                             {
                                 "n_input_tokens": 12000,
@@ -186,11 +185,9 @@ def _write_source_specific_fixture(source: str, raw_dir: Path) -> None:
                         "finished_at": "2026-11-13T21:10:00+00:00",
                         "agent_execution_started_at": "2026-11-13T21:00:05+00:00",
                         "agent_execution_finished_at": "2026-11-13T21:10:05+00:00",
-                        "agent_config": {
-                            "name": "claude-code",
-                            "model_name": "deepseek/deepseek-v4-1-flash-1017",
-                            "kwargs": {},
-                        },
+                        "agent_name": "claude-code",
+                        "agent_model": "deepseek/deepseek-v4-1-flash-1017",
+                        "agent_kwargs": {},
                         "trial_model": [],  # Missing cost must remain None
                     }
                 ]
@@ -791,6 +788,202 @@ def test_download_guard_rejects_traversal_and_binary_content_type(tmp_path: Path
     )
     with pytest.raises(DownloadGuardError, match="max-bytes"):
         guard_cached.download_file("https://example.com/cached.json", cached_rel, skip_existing=True)
+
+
+def test_terminal_bench_converter_falls_back_to_detail_agent_fields(tmp_path: Path):
+    raw_dir = tmp_path / "raw_tb_fallback"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    (raw_dir / "registry.json").write_text(
+        json.dumps([{"tasks": [{"name": "shadow-relay", "path": "tasks/shadow-relay"}]}]),
+        encoding="utf-8",
+    )
+    tdir = raw_dir / "tasks" / "shadow-relay"
+    tdir.mkdir(parents=True, exist_ok=True)
+    (tdir / "instruction.md").write_text("Solve shadow-relay.", encoding="utf-8")
+    (tdir / "task.toml").write_text('[metadata]\ncategory = "Security"\n', encoding="utf-8")
+    # Omit leaderboard.json and leave waffle m="" so convert.py exercises detail.agent_* fallback
+    (raw_dir / "waffle.json").write_text(
+        json.dumps(
+            {
+                "jobs": ["job-1"],
+                "doms": [
+                    {
+                        "name": "Security",
+                        "tasks": [
+                            {
+                                "task": "shadow-relay",
+                                "ts": [
+                                    {"o": "p", "m": "", "r": "missing-row", "id": "trial-1", "j": "job-1", "e": None},
+                                    {"o": "f", "m": "", "r": "missing-row-2", "id": "trial-2", "j": "job-1", "e": "RuntimeError"},
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    jobs_dir = raw_dir / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    (jobs_dir / "job-1.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "trial-1",
+                    "job_id": "job-1",
+                    "task_name": "terminal-bench/shadow-relay",
+                    "rewards": {"reward": 1.0},
+                    "agent_name": "copilot-cli",
+                    "agent_model": "fusion",
+                    "agent_kwargs": {"fusion_tier": "max"},
+                    "trial_model": [],
+                },
+                {
+                    "id": "trial-2",
+                    "job_id": "job-1",
+                    "task_name": "terminal-bench/shadow-relay",
+                    "rewards": {"reward": 0.0},
+                    "agent_name": "claude-code",
+                    "agent_model": "anthropic/claude-opus-5-5",
+                    "agent_kwargs": {"reasoning_effort": "none"},
+                    "trial_model": [],
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    cv_mod = _load_script_module(Path("benchmark-data/terminal-bench-4.1/convert.py"), "tb_cv_fallback")
+    out_jsonl = tmp_path / "tb_fallback.jsonl"
+    assert cv_mod.convert(raw_dir=raw_dir, out_jsonl=out_jsonl) == 2
+    rows = [
+        NormalizedBenchmarkRecord.model_validate_json(line)
+        for line in out_jsonl.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    by_tid = {r.trial_id: r for r in rows}
+    assert by_tid["trial-1"].raw_model_id == "fusion"
+    assert by_tid["trial-1"].harness == "copilot-cli"
+    assert by_tid["trial-1"].thinking == "max"
+    assert by_tid["trial-2"].raw_model_id == "anthropic/claude-opus-5-5"
+    assert by_tid["trial-2"].harness == "claude-code"
+    assert by_tid["trial-2"].thinking == "none"
+
+
+@pytest.mark.parametrize(
+    "redirect_target",
+    [
+        "https://cdn.example.com/tasks/t1/environment/Dockerfile",
+        "https://cdn.example.com/tasks/t1/tests/test.sh",
+        "https://cdn.example.com/blobs/archive.tar.gz",
+        "https://cdn.example.com/data/corpus.jsonl",
+    ],
+)
+def test_download_guard_blocks_unsafe_redirect_targets(redirect_target: str, tmp_path: Path):
+    def redirect_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://example.com/safe.json":
+            return httpx.Response(302, headers={"Location": redirect_target})
+        return httpx.Response(200, content=b"{}", headers={"Content-Type": "application/json"})
+
+    guard = DownloadGuard(
+        out_dir=tmp_path,
+        max_bytes=10000,
+        client=httpx.Client(follow_redirects=True, transport=httpx.MockTransport(redirect_handler)),
+    )
+    with pytest.raises(DownloadGuardError):
+        guard.download_file("https://example.com/safe.json", Path("safe.json"))
+    assert not (tmp_path / "safe.json").exists()
+
+
+def test_download_guard_allows_extensionless_lfs_redirect_and_blocks_html_or_media(tmp_path: Path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://huggingface.co/datasets/org/repo/resolve/main/data.json":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://huggingface.co/api/resolve-cache/datasets/org/repo/abc123def"},
+            )
+        if url.endswith("/abc123def"):
+            return httpx.Response(200, text='{"ok": true}', headers={"Content-Type": "text/plain; charset=utf-8"})
+        if url.endswith("/err.json"):
+            return httpx.Response(200, text="<html>Error page</html>", headers={"Content-Type": "text/html; charset=utf-8"})
+        if url.endswith("/meta/"):
+            return httpx.Response(200, text="<html><body>ok</body></html>", headers={"Content-Type": "text/html; charset=utf-8"})
+        if url.endswith("/pic.json"):
+            return httpx.Response(200, content=b"PNG", headers={"Content-Type": "image/png"})
+        if url.endswith("/vid.json"):
+            return httpx.Response(200, content=b"MP4", headers={"Content-Type": "video/mp4"})
+        if url.endswith("/aud.json"):
+            return httpx.Response(200, content=b"MP3", headers={"Content-Type": "audio/mpeg"})
+        if url.endswith("/doc.json"):
+            return httpx.Response(200, content=b"%PDF", headers={"Content-Type": "application/pdf"})
+        return httpx.Response(404)
+
+    guard = DownloadGuard(
+        out_dir=tmp_path,
+        max_bytes=10000,
+        client=httpx.Client(follow_redirects=True, transport=httpx.MockTransport(handler)),
+    )
+    # Extensionless HF resolve-cache redirect succeeds cleanly
+    saved = guard.download_file(
+        "https://huggingface.co/datasets/org/repo/resolve/main/data.json",
+        Path("data.json"),
+    )
+    assert json.loads(saved.read_text(encoding="utf-8")) == {"ok": True}
+
+    # Unexpected 200 text/html is rejected unless allow_html_metadata=True
+    with pytest.raises(DownloadGuardError, match="HTML Content-Type"):
+        guard.download_file("https://example.com/err.json", Path("err.json"))
+    html_bytes = guard.fetch_bytes(
+        "https://example.com/meta/",
+        dest_relpath=Path("meta.json"),
+        allow_html_metadata=True,
+    )
+    assert b"<html>" in html_bytes
+
+    for bad_path in ("pic.json", "vid.json", "aud.json", "doc.json"):
+        with pytest.raises(DownloadGuardError, match="Content-Type"):
+            guard.download_file(f"https://example.com/{bad_path}", Path(bad_path))
+
+
+def test_deduplicate_records_merges_missing_telemetry_and_rejects_verdict_conflict(caplog):
+    base = NormalizedBenchmarkRecord(
+        task_id="t1",
+        source_benchmark="terminal-bench-4.1",
+        group_key="terminal-bench-4.1:security",
+        task_text="Solve t1.",
+        raw_model_id="Claude Opus 5.5",
+        harness="Claude Code",
+        thinking="max",
+        trial_id="trial-1",
+        passed=True,
+        failure_type="value_correct",
+        input_tokens=None,
+        output_tokens=None,
+        cached_tokens=None,
+        cost_usd=None,
+        latency_sec=None,
+    )
+    richer = base.model_copy(
+        update={
+            "input_tokens": 1200,
+            "output_tokens": 300,
+            "cached_tokens": 800,
+            "cost_usd": 0.42,
+            "latency_sec": 12.5,
+        }
+    )
+    with caplog.at_level("WARNING", logger="offline.ingest.schema"):
+        merged = deduplicate_records([base, richer])
+    assert len(merged) == 1
+    assert merged[0].cost_usd == 0.42
+    assert merged[0].input_tokens == 1200
+    assert merged[0].latency_sec == 12.5
+    assert "Enriched duplicate trial" in caplog.text
+
+    conflicting = base.model_copy(update={"passed": False, "failure_type": "other"})
+    with pytest.raises(ValueError, match="Conflicting 'passed' verdict"):
+        deduplicate_records([base, conflicting])
 
 
 def test_failure_type_normalization_taxonomy():
