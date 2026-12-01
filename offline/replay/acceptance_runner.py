@@ -32,6 +32,7 @@ from control_plane.rollout.controller import RolloutController, _percentile
 from control_plane.storage.db import ActiveRolloutState, SQLiteStore
 from offline.evolution.gate import evaluate_evolution_gate, promote_if_passed
 from offline.evolution.misroute_miner import mine_misroute_packet
+from offline.ingest.pipeline import _load_pricing_table
 from offline.policy.baselines import BaselineComparisonReport, evaluate_four_baselines
 from offline.replay._dry_run_fixtures import (
     DEFAULT_CONFIG_YAML,
@@ -40,7 +41,13 @@ from offline.replay._dry_run_fixtures import (
     build_dry_run_fixtures,
     build_mock_simulation_tasks,
 )
-from offline.replay.harness import ReplayReport, ReplayTask, load_replay_tasks, run_four_baseline_replay
+from offline.replay.harness import (
+    ReplayReport,
+    ReplayTask,
+    _accepts_kwarg,
+    load_replay_tasks,
+    run_four_baseline_replay,
+)
 
 _ENV_PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _SHORT_CIRCUIT_REASONS = frozenset({"fail_closed_attachment", "fail_closed_clipped_packet"})
@@ -123,9 +130,12 @@ class _ASGISidecarAdapter:
         finally:
             self._stack.close()
 
-    def route(self, req: RouteRequest) -> RouteResponse:
+    def route(self, req: RouteRequest, *, timeout_sec: float | None = None) -> RouteResponse:
         assert self._runner is not None and self._client is not None
-        resp = self._runner.run(self._client.post("/v1/route", json=req.model_dump(mode="json")))
+        post_kwargs: dict[str, Any] = {"json": req.model_dump(mode="json")}
+        if timeout_sec is not None:
+            post_kwargs["timeout"] = min(10.0, max(0.05, float(timeout_sec)))
+        resp = self._runner.run(self._client.post("/v1/route", **post_kwargs))
         resp.raise_for_status()
         return RouteResponse.model_validate(resp.json())
 
@@ -138,15 +148,24 @@ class _ObservedRouteClient:
         self._sidecar_url = sidecar_url.rstrip("/")
         self.records: list[RouteResponse] = []
 
-    def route(self, req: RouteRequest) -> RouteResponse:
+    def route(self, req: RouteRequest, *, timeout_sec: float | None = None) -> RouteResponse:
         t0 = time.perf_counter()
         if hasattr(self._inner, "route"):
-            raw = self._inner.route(req)
+            if timeout_sec is not None and _accepts_kwarg(self._inner.route, "timeout_sec"):
+                raw = self._inner.route(req, timeout_sec=float(timeout_sec))
+            else:
+                raw = self._inner.route(req)
         elif hasattr(self._inner, "post"):
             payload = req.model_dump(mode="json")
             has_base = getattr(self._inner, "base_url", None)
             target = "/v1/route" if has_base else f"{self._sidecar_url}/v1/route"
-            http_resp = self._inner.post(target, json=payload)
+            post_kwargs: dict[str, Any] = {"json": payload}
+            if timeout_sec is not None and (
+                isinstance(self._inner, httpx.Client)
+                or _accepts_kwarg(self._inner.post, "timeout")
+            ):
+                post_kwargs["timeout"] = min(10.0, max(0.05, float(timeout_sec)))
+            http_resp = self._inner.post(target, **post_kwargs)
             if hasattr(http_resp, "raise_for_status"):
                 http_resp.raise_for_status()
             raw = http_resp.json() if hasattr(http_resp, "json") else http_resp
@@ -643,6 +662,7 @@ def _collect_route_telemetry(
     db_path: Path | None,
     observed_client: _ObservedRouteClient | None,
     mock_jev: DryRunJevClient | None,
+    expected_route_calls: int | None = None,
 ) -> dict[str, Any]:
     """Collect real Control Plane latency, Clef call compliance, and Neon-0 verification."""
     decision_model_id = config.decision_model.model_id
@@ -679,12 +699,17 @@ def _collect_route_telemetry(
         expected_calls = mock_jev.calls if mock_jev is not None else None
         clef_ok, clef_calls = _evaluate_clef_compliance(clef_records, expected_clef_calls=expected_calls)
 
+    if expected_route_calls is not None and expected_route_calls > 0:
+        if len(clef_records) != expected_route_calls:
+            clef_ok = False
+
     p95 = _percentile(latencies, 95.0)
     return {
         "control_plane_local_p95_ms": float(p95) if p95 is not None else 0.0,
         "online_clef_compliant": clef_ok,
         "online_clef_calls_observed": clef_calls,
         "online_route_decisions": len(clef_records),
+        "expected_route_calls": expected_route_calls,
         "online_neon_calls": neon_count,
         "decision_model_id": decision_model_id,
     }
@@ -694,6 +719,7 @@ def _evaluate_redlines(
     *,
     replay_mode: ReplayMode,
     stage4_live_replay_executed: bool,
+    stage4_replay_mode_valid: bool | None = None,
     positive_cycle_promoted: bool,
     fault_injection_rolled_back: bool,
     blocked_faulty_version: bool,
@@ -728,9 +754,19 @@ def _evaluate_redlines(
         replay_cost_red_pct = -100.0
     replay_cache_drop_pp = round((strong.cache_hit_ratio - ad.cache_hit_ratio) * 100.0, 4)
     replay_latency_ok = ad.median_e2e_latency_ms <= max(strong.median_e2e_latency_ms * 1.05, 1.0)
+    raw_mode_valid = (
+        replay_mode in ("live_replay", "dry_run_fixture", "custom_client")
+        if stage4_replay_mode_valid is None
+        else bool(stage4_replay_mode_valid)
+    )
+    effective_mode_valid = (
+        raw_mode_valid
+        and replay_mode in ("live_replay", "dry_run_fixture", "custom_client")
+        and (replay_mode != "live_replay" or bool(stage4_live_replay_executed))
+    )
 
     checks = {
-        "stage4_live_replay_executed": stage4_live_replay_executed,
+        "stage4_replay_mode_valid": effective_mode_valid,
         "positive_cycle_promoted": positive_cycle_promoted,
         "fault_injection_rolled_back": fault_injection_rolled_back,
         "blocked_faulty_version": blocked_faulty_version,
@@ -751,6 +787,7 @@ def _evaluate_redlines(
     }
     redlines = {
         **checks,
+        "stage4_live_replay_executed": bool(stage4_live_replay_executed and replay_mode == "live_replay"),
         "replay_mode": replay_mode,
         "replay_accuracy_drop_pp": replay_acc_drop_pp,
         "replay_cost_reduction_pct": replay_cost_red_pct,
@@ -788,6 +825,68 @@ def _format_offline_scope_table(scope_dict: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _format_drop_pp(drop_pp: float) -> str:
+    delta = -float(drop_pp)
+    if abs(delta) < 1e-9:
+        delta = 0.0
+    if drop_pp >= -1e-9:
+        val = 0.0 if abs(drop_pp) < 1e-9 else float(drop_pp)
+        return f"{val:.2f} pp drop (delta {delta:+.2f} pp)"
+    return f"{abs(drop_pp):.2f} pp gain (delta {delta:+.2f} pp)"
+
+
+def _format_pareto_comparison_section(
+    off: Mapping[str, Any],
+    rep: Mapping[str, Any],
+) -> list[str]:
+    rows: list[str] = []
+    for label, scope_key in (
+        ("`frozen_milestone_holdout (full_split)`", "full_split"),
+        ("`frozen_milestone_holdout (strict_common_intersection)`", "strict_intersection"),
+    ):
+        arms = off.get(scope_key, {}).get("arms", {})
+        if "adaptive_router" in arms and "original_dsh_shift_router" in arms:
+            ad = arms["adaptive_router"]
+            sr = arms["original_dsh_shift_router"]
+            pass_delta_pp = (float(ad["pass_rate"]) - float(sr["pass_rate"])) * 100.0
+            sr_cps = float(sr["cost_per_successful_task"])
+            ad_cps = float(ad["cost_per_successful_task"])
+            cps_red = ((sr_cps - ad_cps) / sr_cps * 100.0) if sr_cps > 0.0 else 0.0
+            rows.append(
+                f"| {label} | {ad['pass_rate']:.4f} / ${ad_cps:.2f} | "
+                f"{sr['pass_rate']:.4f} / ${sr_cps:.2f} | {pass_delta_pp:+.2f} pp | {cps_red:+.1f}% |"
+            )
+
+    rep_arms = rep.get("arms", {})
+    if "adaptive_router" in rep_arms and "shift_router_orig" in rep_arms:
+        ad_r = rep_arms["adaptive_router"]
+        sr_r = rep_arms["shift_router_orig"]
+        pass_delta_pp = (float(ad_r["pass_rate"]) - float(sr_r["pass_rate"])) * 100.0
+        ad_cps_r = ad_r.get("cost_per_successful_task")
+        sr_cps_r = sr_r.get("cost_per_successful_task")
+        ad_cps_str = f"${ad_cps_r:.4f}" if ad_cps_r is not None else "N/A"
+        sr_cps_str = f"${sr_cps_r:.4f}" if sr_cps_r is not None else "N/A"
+        if ad_cps_r is not None and sr_cps_r is not None and sr_cps_r > 0.0:
+            cps_red_str = f"{((sr_cps_r - ad_cps_r) / sr_cps_r * 100.0):+.1f}%"
+        else:
+            cps_red_str = "N/A"
+        rows.append(
+            f"| `stage4_replay (shift_router_orig)` | {ad_r['pass_rate']:.4f} / {ad_cps_str} | "
+            f"{sr_r['pass_rate']:.4f} / {sr_cps_str} | {pass_delta_pp:+.2f} pp | {cps_red_str} |"
+        )
+
+    if not rows:
+        return []
+    return [
+        "### Pareto Comparison (`adaptive_router` vs `original_dsh_shift_router`)",
+        "",
+        "| Scope | `adaptive_router` Pass / CPS | `original_dsh_shift_router` Pass / CPS | Pass Delta (pp) | CPS Reduction vs `shift_router` |",
+        "| :--- | :---: | :---: | :---: | :---: |",
+        *rows,
+        "",
+    ]
+
+
 def _format_acceptance_markdown(summary: AcceptanceSummary) -> str:
     ev = summary.evidence
     pos = ev["positive_cycle"]
@@ -804,7 +903,14 @@ def _format_acceptance_markdown(summary: AcceptanceSummary) -> str:
     if summary.replay_mode == "simulated_mock":
         lines.extend(
             [
-                "> **[SIMULATED_MOCK_REPLAY] 警告：** Stage 4 受控回放运行于离线模拟模式 (`--mock-replay`)，未执行 `docs/config.yaml` 真实 API 多轮回放；因此 `stage4_live_replay_executed=False` 且 `all_targets_met=False`，不可作为真实上线结项签收凭证（Stage 1–3 仍为真实冻结产物实测结果）。",
+                "> **[SIMULATED_MOCK_REPLAY] 警告：** Stage 4 受控回放运行于离线模拟模式 (`--mock-replay`)，未执行 `docs/config.yaml` 真实 API 多轮回放；因此 `stage4_live_replay_executed=False` 且 `stage4_replay_mode_valid=False` (`all_targets_met=False`)，不可作为真实上线结项签收凭证（Stage 1–3 仍为真实冻结产物实测结果）。",
+                "",
+            ]
+        )
+    elif summary.replay_mode == "dry_run_fixture":
+        lines.extend(
+            [
+                "> **[DRY_RUN_FIXTURES] 提示：** 当前运行于合成夹具演练模式 (`--dry-run-fixtures`)，Stage 1–4 均使用确定性合成数据集与模拟 LLM/Clef 夹具完成校验（`stage4_live_replay_executed=False`、`stage4_replay_mode_valid=True`），不可替代真实工作区 API 终测签收。",
                 "",
             ]
         )
@@ -818,14 +924,14 @@ def _format_acceptance_markdown(summary: AcceptanceSummary) -> str:
             "",
             "| 验收指标 | 目标红线 | 实测结果 | 达标 |",
             "| :--- | :--- | :--- | :---: |",
-            f"| Stage 4 回放真实执行校验 | `live_replay` / `dry_run_fixture` / `custom_client` (`!= simulated_mock`) | `replay_mode={summary.replay_mode}` | {'PASS' if red['stage4_live_replay_executed'] else 'FAIL'} |",
-            f"| 离线全量成功率降幅 (`full_split`) | `<= 3.0 pp` | `{summary.accuracy_drop_pp:+.2f} pp` | {'PASS' if red['offline_full_accuracy_drop_le_3pp'] else 'FAIL'} |",
-            f"| 离线严格公共交集成功率降幅 (`strict_common_intersection`) | `<= 3.0 pp` | `{summary.strict_intersection_accuracy_drop_pp:+.2f} pp` | {'PASS' if red['offline_strict_accuracy_drop_le_3pp'] else 'FAIL'} |",
+            f"| Stage 4 回放模式与真实执行校验 | `live_replay` / `dry_run_fixture` / `custom_client` (`!= simulated_mock`) | `replay_mode={summary.replay_mode}`, `live_executed={red['stage4_live_replay_executed']}` | {'PASS' if red['stage4_replay_mode_valid'] else 'FAIL'} |",
+            f"| 离线全量成功率降幅 (`full_split`) | `<= 3.0 pp` | `{_format_drop_pp(summary.accuracy_drop_pp)}` | {'PASS' if red['offline_full_accuracy_drop_le_3pp'] else 'FAIL'} |",
+            f"| 离线严格公共交集成功率降幅 (`strict_common_intersection`) | `<= 3.0 pp` | `{_format_drop_pp(summary.strict_intersection_accuracy_drop_pp)}` | {'PASS' if red['offline_strict_accuracy_drop_le_3pp'] else 'FAIL'} |",
             f"| 离线全量单成功任务总成本降幅 (含分类器) | `>= 30.0%` | `{summary.cost_reduction_pct:+.1f}%` | {'PASS' if red['offline_full_cost_reduction_ge_30pct'] else 'FAIL'} |",
             f"| 离线严格公共交集成本降幅 (含分类器) | `>= 30.0%` | `{summary.strict_intersection_cost_reduction_pct:+.1f}%` | {'PASS' if red['offline_strict_cost_reduction_ge_30pct'] else 'FAIL'} |",
-            f"| 受控任务 {rep['repeats']}-repeat 成功率降幅 (`adaptive_router` vs `all_strong`) | `<= 3.0 pp` (`All-N={summary.replay_all_repeats_pass_rate:.1%}`) | `{red['replay_accuracy_drop_pp']:+.2f} pp` | {'PASS' if red['replay_accuracy_drop_le_3pp'] else 'FAIL'} |",
+            f"| 受控任务 {rep['repeats']}-repeat 成功率降幅 (`adaptive_router` vs `all_strong`) | `<= 3.0 pp` (`All-N={summary.replay_all_repeats_pass_rate:.1%}`) | `{_format_drop_pp(red['replay_accuracy_drop_pp'])}` | {'PASS' if red['replay_accuracy_drop_le_3pp'] else 'FAIL'} |",
             f"| 受控任务单成功任务总成本降幅 (含 `classifier_cost_usd`) | `>= 30.0%` (`clf=${summary.replay_classifier_cost_usd:.4f}`) | `{red['replay_cost_reduction_pct']:+.1f}%` | {'PASS' if red['replay_cost_reduction_ge_30pct'] else 'FAIL'} |",
-            f"| Prompt Cache 命中率保护 (`cache_hit_ratio`) | 较强模型下降 `<= 10.0 pp` | `{summary.replay_cache_hit_ratio:.1%}` (`drop={red['replay_cache_drop_pp']:+.2f} pp`) | {'PASS' if red['replay_cache_collapse_le_10pp'] else 'FAIL'} |",
+            f"| Prompt Cache 命中率保护 (`cache_hit_ratio`) | 较强模型下降 `<= 10.0 pp` | `{summary.replay_cache_hit_ratio:.1%}` (`{_format_drop_pp(red['replay_cache_drop_pp'])}`) | {'PASS' if red['replay_cache_collapse_le_10pp'] else 'FAIL'} |",
             f"| 端到端中位耗时 (`median_e2e_latency_ms`) | 持平或优于 `all_strong` | `{summary.replay_median_e2e_latency_ms:.1f} ms` vs `{red['replay_strong_median_e2e_latency_ms']:.1f} ms` | {'PASS' if red['replay_median_e2e_latency_le_strong'] else 'FAIL'} |",
             f"| 控制面纯本地推理 P95 延迟 | `<= 30.0 ms` | `{red['control_plane_local_p95_ms']:.2f} ms` | {'PASS' if red['control_plane_local_p95_le_30ms'] else 'FAIL'} |",
             f"| 在线分类调用 / Neon 调用 / 问题数 (`unclear`) | `Clef<=1/turn`, `Neon=0`, `<=9` 问含 `unclear` | `Clef_ok={red['online_clef_calls_per_turn_eq_1']}` (`{red['online_clef_calls_observed']}/{red['online_route_decisions']}`), `Neon={red['online_neon_calls']}`, `Q={red['question_count']}` (`unclear={red['all_questions_have_unclear']}`) | {'PASS' if red['question_count_le_9_with_unclear'] and red['online_clef_calls_per_turn_eq_1'] and red['online_neon_calls_eq_0'] else 'FAIL'} |",
@@ -838,6 +944,7 @@ def _format_acceptance_markdown(summary: AcceptanceSummary) -> str:
     )
     lines.extend(_format_offline_scope_table(off["full_split"]))
     lines.extend(_format_offline_scope_table(off["strict_intersection"]))
+    lines.extend(_format_pareto_comparison_section(off, rep))
 
     lines.extend(
         [
@@ -882,15 +989,15 @@ def _resolve_replay_mode(
     dry_run_fixtures: bool,
     live_replay: bool | None,
     llm_client: Any,
-) -> tuple[ReplayMode, bool, bool]:
-    """Resolve (replay_mode, effective_live_replay, stage4_live_replay_executed)."""
+) -> tuple[ReplayMode, bool, bool, bool]:
+    """Resolve (replay_mode, effective_live_replay, stage4_live_replay_executed, stage4_replay_mode_valid)."""
     if dry_run_fixtures:
-        return "dry_run_fixture", False, True
+        return "dry_run_fixture", False, False, True
     if llm_client is not None:
-        return "custom_client", bool(live_replay is True), True
+        return "custom_client", bool(live_replay is True), False, True
     if live_replay is False:
-        return "simulated_mock", False, False
-    return "live_replay", True, True
+        return "simulated_mock", False, False, False
+    return "live_replay", True, True, True
 
 
 def run_v1_acceptance_drill(
@@ -908,7 +1015,12 @@ def run_v1_acceptance_drill(
     ws_dir.mkdir(parents=True, exist_ok=True)
     out_md = Path(out_markdown)
 
-    replay_mode, effective_live_replay, stage4_live_replay_executed = _resolve_replay_mode(
+    (
+        replay_mode,
+        effective_live_replay,
+        stage4_live_replay_executed,
+        stage4_replay_mode_valid,
+    ) = _resolve_replay_mode(
         dry_run_fixtures=dry_run_fixtures,
         live_replay=live_replay,
         llm_client=llm_client,
@@ -961,7 +1073,7 @@ def run_v1_acceptance_drill(
 
         # Stage 4: Controlled multi-turn replay across all 5 arms + real Control Plane latency telemetry.
         config = _load_or_mock_config(ws_dir, drill_dir, live_replay=effective_live_replay)
-        pricing_map = json.loads(Path(inputs["pricing_path"]).read_text(encoding="utf-8"))
+        pricing_map = _load_pricing_table(inputs["pricing_path"])
         effective_llm = (
             llm_client
             if llm_client is not None
@@ -1001,15 +1113,20 @@ def run_v1_acceptance_drill(
                 replay_kwargs["route_client"] = sidecar_adapter
                 replay_report = run_four_baseline_replay(**replay_kwargs)
 
+        expected_route_calls = sum(
+            r.route_calls for r in replay_report.attempts_log if r.arm == "adaptive_router"
+        )
         route_telemetry = _collect_route_telemetry(
             config,
             db_path=sidecar_db,
             observed_client=observed_route,
             mock_jev=mock_jev,
+            expected_route_calls=expected_route_calls,
         )
         all_targets_met, redlines = _evaluate_redlines(
             replay_mode=replay_mode,
             stage4_live_replay_executed=stage4_live_replay_executed,
+            stage4_replay_mode_valid=stage4_replay_mode_valid,
             positive_cycle_promoted=positive_cycle_promoted,
             fault_injection_rolled_back=fault_injection_rolled_back,
             blocked_faulty_version=blocked_faulty_version,

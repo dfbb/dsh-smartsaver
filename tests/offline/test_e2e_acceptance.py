@@ -102,7 +102,8 @@ def test_acceptance_drill_enforces_anti_leakage_anti_flapping_and_sha_blacklist(
     assert fi["retagged_sha_reregister_blocked"] is True
 
     redlines = ev["redlines"]
-    assert redlines["stage4_live_replay_executed"] is True
+    assert redlines["stage4_replay_mode_valid"] is True
+    assert redlines["stage4_live_replay_executed"] is False
     assert redlines["control_plane_local_p95_ms"] <= 30.0
     assert redlines["question_count"] <= 9
     assert redlines["all_questions_have_unclear"] is True
@@ -123,6 +124,9 @@ def test_acceptance_report_markdown_contains_all_spec_sections_and_cleans_temp_d
 
     text = out_md.read_text(encoding="utf-8")
     for required_token in (
+        "[DRY_RUN_FIXTURES]",
+        "Pareto Comparison (`adaptive_router` vs `original_dsh_shift_router`)",
+        "pp drop (delta",
         "frozen_milestone_holdout",
         "full_split",
         "strict_common_intersection",
@@ -228,6 +232,11 @@ def test_real_workspace_layout_custom_client_and_simulated_mock_banner(
     with pytest.raises(ConfigError, match="Missing required environment variable"):
         run_v1_acceptance_drill(ws, ws / "out_default_live.md", dry_run_fixtures=False, replay_repeats=1)
 
+    # Underscore-prefixed metadata keys in pricing_table.json must be filtered cleanly
+    pricing_with_meta = json.loads((ws / "data" / "pricing_table.json").read_text(encoding="utf-8"))
+    pricing_with_meta["_metadata_note"] = "ignored comment"
+    (ws / "data" / "pricing_table.json").write_text(json.dumps(pricing_with_meta), encoding="utf-8")
+
     # 2. Explicit live_replay=False (--mock-replay) emits [SIMULATED_MOCK_REPLAY] and sets all_targets_met=False.
     sim_md = ws / "sim_report.md"
     sim_summary = run_v1_acceptance_drill(
@@ -242,6 +251,7 @@ def test_real_workspace_layout_custom_client_and_simulated_mock_banner(
     assert sim_summary.fault_injection_rolled_back is True
     assert sim_summary.blocked_faulty_version is True
     assert sim_summary.evidence["redlines"]["stage4_live_replay_executed"] is False
+    assert sim_summary.evidence["redlines"]["stage4_replay_mode_valid"] is False
     assert sim_summary.all_targets_met is False
     assert "[SIMULATED_MOCK_REPLAY]" in sim_md.read_text(encoding="utf-8")
 
@@ -284,6 +294,8 @@ def test_real_workspace_layout_custom_client_and_simulated_mock_banner(
         route_client=_SpyRoute(),
     )
     assert custom_summary.replay_mode == "custom_client"
+    assert custom_summary.evidence["redlines"]["stage4_live_replay_executed"] is False
+    assert custom_summary.evidence["redlines"]["stage4_replay_mode_valid"] is True
     assert custom_summary.all_targets_met is True
     assert len(seen_route_reqs) > 0
     rt_tel = custom_summary.evidence["replay"]["route_telemetry"]
@@ -485,11 +497,39 @@ def test_clef_compliance_short_circuit_and_asgi_preserves_cache_cfg(tmp_path: Pa
         assert r_att.clef_called is False
         assert r_att.decision_reason == "fail_closed_attachment"
 
-    tel = _collect_route_telemetry(cfg, db_path=db_path, observed_client=None, mock_jev=mock_jev)
+    tel = _collect_route_telemetry(
+        cfg,
+        db_path=db_path,
+        observed_client=None,
+        mock_jev=mock_jev,
+        expected_route_calls=2,
+    )
     assert tel["online_clef_compliant"] is True
     assert tel["online_clef_calls_observed"] == 1
     assert tel["online_route_decisions"] == 2
     assert tel["online_neon_calls"] == 0
+
+    # Missing routing_decisions row (e.g. silent sidecar 500 fallback) MUST fail compliance!
+    tel_missing = _collect_route_telemetry(
+        cfg,
+        db_path=db_path,
+        observed_client=None,
+        mock_jev=mock_jev,
+        expected_route_calls=3,
+    )
+    assert tel_missing["online_clef_compliant"] is False
+    assert tel_missing["online_route_decisions"] == 2
+
+    # Verify _ASGISidecarAdapter.route accepts optional timeout_sec forwarded from harness
+    with _ASGISidecarAdapter(
+        config=cfg,
+        registry_dir=built["registry_dir"],
+        db_path=tmp_path / "timeout_kwarg.sqlite",
+        pricing_path=built["pricing_path"],
+        jev_client=DryRunJevClient(),
+    ) as adapter2:
+        r_t = adapter2.route(RouteRequest(session_id="s2", turn_id="t0", request_text="Fix typo"), timeout_sec=3.0)
+        assert r_t.clef_called is True
 
 
 def test_evaluate_redlines_rejects_any_spec_target_breach() -> None:
@@ -587,3 +627,52 @@ def test_evaluate_redlines_rejects_any_spec_target_breach() -> None:
     )
     met_cache, _ = _evaluate_redlines(**{**base_kwargs, "replay_report": collapsed_report})
     assert met_cache is False
+
+    # Replay breach cases: accuracy drop, cost reduction, and median latency
+    low_acc_report = ReplayReport(
+        repeats=3,
+        total_tasks=2,
+        arms={"all_strong": strong, "adaptive_router": adaptive.model_copy(update={"pass_rate": 0.90})},
+        attempts_log=[],
+    )
+    met_acc, red_acc = _evaluate_redlines(**{**base_kwargs, "replay_report": low_acc_report})
+    assert met_acc is False
+    assert red_acc["replay_accuracy_drop_le_3pp"] is False
+
+    high_cost_report = ReplayReport(
+        repeats=3,
+        total_tasks=2,
+        arms={
+            "all_strong": strong,
+            "adaptive_router": adaptive.model_copy(update={"cost_per_successful_task": 0.08}),
+        },
+        attempts_log=[],
+    )
+    met_cost, red_cost = _evaluate_redlines(**{**base_kwargs, "replay_report": high_cost_report})
+    assert met_cost is False
+    assert red_cost["replay_cost_reduction_ge_30pct"] is False
+
+    slow_report = ReplayReport(
+        repeats=3,
+        total_tasks=2,
+        arms={
+            "all_strong": strong,
+            "adaptive_router": adaptive.model_copy(update={"median_e2e_latency_ms": 1200.0}),
+        },
+        attempts_log=[],
+    )
+    met_lat, red_lat = _evaluate_redlines(**{**base_kwargs, "replay_report": slow_report})
+    assert met_lat is False
+    assert red_lat["replay_median_e2e_latency_le_strong"] is False
+
+    # simulated_mock must fail stage4_replay_mode_valid and all_targets_met
+    met_sim, red_sim = _evaluate_redlines(
+        **{
+            **base_kwargs,
+            "replay_mode": "simulated_mock",
+            "stage4_live_replay_executed": False,
+        }
+    )
+    assert met_sim is False
+    assert red_sim["stage4_replay_mode_valid"] is False
+    assert red_sim["stage4_live_replay_executed"] is False

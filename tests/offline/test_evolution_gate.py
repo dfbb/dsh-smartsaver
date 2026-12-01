@@ -20,10 +20,16 @@ from offline.evolution.gate import (
     ensure_candidate_question_features,
     evaluate_evolution_gate,
     promote_if_passed,
+    validate_evolution_questions,
 )
-from offline.evolution.misroute_miner import MisroutePacketSummary, mine_misroute_packet
+from offline.evolution.misroute_miner import (
+    MisroutePacketSummary,
+    _write_json_atomic,
+    mine_misroute_packet,
+)
 from offline.ingest.pipeline import build_unified_dataset
 from offline.ingest.schema import NormalizedBenchmarkRecord, write_normalized_jsonl
+from offline.selection.selector import batch_classify_tasks
 
 
 def _pricing() -> dict[str, dict[str, float]]:
@@ -984,3 +990,239 @@ def test_p5_neon_evolution_prompt_template_exists_and_enforces_boundaries():
     assert "unclear" in text
     assert "9" in text
     assert "cache_hit_ratio" in text or "cache_break_count" in text
+    assert "out_features_pq" in text
+
+
+def test_validate_evolution_questions_case_insensitive_dedup_and_promote_leakage(tmp_path: Path):
+    with pytest.raises(ValueError, match="Duplicate candidate question id"):
+        validate_evolution_questions(
+            [
+                {"id": "q_arch", "prompt": "First question?", "options": ["yes", "no", "unclear"]},
+                {"id": "Q_Arch", "prompt": "Second question?", "options": ["yes", "no", "unclear"]},
+            ]
+        )
+
+    with pytest.raises(ValueError, match="Duplicate candidate question prompt"):
+        validate_evolution_questions(
+            [
+                {"id": "q_one", "prompt": "Needs   multi-step\twork?", "options": ["yes", "no", "unclear"]},
+                {"id": "q_two", "prompt": "needs multi-step work?", "options": ["yes", "no", "unclear"]},
+            ]
+        )
+
+    store = SQLiteStore(tmp_path / "promote_leak.sqlite")
+    try:
+        store.set_active_state(
+            ActiveRolloutState(
+                rollout_id="r1",
+                stable_version="v1",
+                canary_version=None,
+                canary_ratio=0.0,
+                stage="stable",
+                stage_started_at=0.0,
+                updated_at=0.0,
+            )
+        )
+        ctrl = RolloutController(store)
+        holdout_gate = EvolutionGateDecision(
+            approved=True,
+            reason="tampered",
+            eval_split="frozen_milestone_holdout",
+            candidate_sha256="sha-cand",
+            stable_sha256="sha-v1",
+            candidate_pass_rate=0.9,
+            stable_pass_rate=0.8,
+            accuracy_delta_pp=10.0,
+            candidate_cost_per_success=1.0,
+            stable_cost_per_success=5.0,
+            utility_gain=0.5,
+            candidate_question_count=2,
+        )
+        with pytest.raises(ValueError, match="leakage"):
+            promote_if_passed(holdout_gate, ctrl, "v2", "sha-cand")
+    finally:
+        store.close()
+
+
+def test_mine_misroute_packet_cost_fallback_max_samples_and_rejects_nan(tmp_path: Path):
+    db_path = tmp_path / "miner_edge.sqlite"
+    store = SQLiteStore(db_path)
+    try:
+        for i in range(4):
+            store.insert_routing_decision(
+                trace_id=f"tr-m-{i}",
+                session_id=f"sess-m-{i}",
+                rollout_id="r1",
+                policy_version="v1",
+                bucket="stable",
+                selected_model="deepseek-flash",
+                thinking=None,
+                decision_reason="min_expected_loss",
+                clef_called=True,
+                clef_probs={"q1": {"yes": 0.2, "no": 0.7, "unclear": 0.1}},
+                classifier_cost_usd=0.00035,
+                created_at=10.0 + i,
+            )
+            store.insert_telemetry_event(
+                trace_id=f"tr-m-{i}",
+                session_id=f"sess-m-{i}",
+                policy_version="v1",
+                bucket="stable",
+                route_source="sidecar_routed",
+                selected_model="deepseek-flash",
+                misroute_suspected=True,
+                execution_cost_usd=0.05,
+                classifier_cost_usd=0.0,
+                created_at=10.0 + i,
+            )
+    finally:
+        store.close()
+
+    all_res = mine_misroute_packet(db_path, min_new_events=1, max_samples=None)
+    assert all_res.misroute_count == 4
+    assert len(all_res.samples) == 4
+    assert all(s.classifier_cost_usd == pytest.approx(0.00035) for s in all_res.samples)
+
+    zero_res = mine_misroute_packet(db_path, min_new_events=1, max_samples=0)
+    assert zero_res.misroute_count == 4
+    assert zero_res.samples == []
+
+    with pytest.raises(ValueError, match="NaN|Out of range"):
+        _write_json_atomic({"bad": float("nan")}, tmp_path / "nan.json")
+
+
+@pytest.mark.asyncio
+async def test_ensure_features_protects_shared_holdout_and_isolates_rewritten_candidate_features(
+    tmp_path: Path,
+):
+    res_pq, _raw_feat_pq, mf_path, initial_qs, pricing_path = _build_dataset_fixtures(
+        tmp_path, n_tasks=40
+    )
+    mf = json.loads(mf_path.read_text(encoding="utf-8"))
+    holdout_ids = set(mf["splits"]["frozen_milestone_holdout"])
+    train_val_ids = set(mf["splits"]["cv_train"]) | set(mf["splits"]["auto_gate_val"])
+    res_df = pd.read_parquet(res_pq)
+    hard_tids = set(
+        res_df[res_df["task_text"].astype(str).str.contains("Hard architectural")]["task_id"].astype(str)
+    )
+
+    class _RealisticJevClient:
+        def __init__(self, *, flip_q_style_for_easy: bool = False) -> None:
+            self.calls: list[tuple[str, list[str]]] = []
+            self.flip = flip_q_style_for_easy
+
+        async def classify_once(
+            self, packet_text: str, questions: list[QuestionSpec], *, allow_candidate_batch: bool = False
+        ) -> DecisionResult:
+            self.calls.append((packet_text, [q.id for q in questions]))
+            is_hard = "Hard architectural" in packet_text
+            probs: dict[str, dict[str, float]] = {}
+            for q in questions:
+                if q.id == "q_arch":
+                    probs[q.id] = (
+                        {"yes": 0.90, "no": 0.07, "unclear": 0.03}
+                        if is_hard
+                        else {"yes": 0.08, "no": 0.89, "unclear": 0.03}
+                    )
+                elif q.id == "q_style" and self.flip:
+                    probs[q.id] = (
+                        {"yes": 0.10, "no": 0.85, "unclear": 0.05}
+                        if is_hard
+                        else {"yes": 0.85, "no": 0.10, "unclear": 0.05}
+                    )
+                else:
+                    probs[q.id] = {"yes": 0.20, "no": 0.75, "unclear": 0.05}
+            return DecisionResult(
+                probabilities=probs,
+                latency_ms=1.0,
+                classifier_cost_usd=0.0002,
+                raw_question_count=len(questions),
+            )
+
+    # Seed shared_pq across ALL splits (including frozen_milestone_holdout) with v1 initial_qs
+    shared_pq = tmp_path / "shared_clef_features.parquet"
+    await batch_classify_tasks(
+        res_pq, initial_qs, _RealisticJevClient(), shared_pq, merge_existing=False
+    )
+    shared_bytes_before = shared_pq.read_bytes()
+    shared_before_df = pd.read_parquet(shared_pq).set_index("task_id")
+    assert holdout_ids.issubset(set(shared_before_df.index))
+
+    rewritten_q_style = QuestionSpec(
+        id="q_style",
+        prompt="Does this task enforce strict JSON output schema?",
+        options=["yes", "no", "unclear"],
+    )
+    cand_questions = [initial_qs[0], rewritten_q_style]
+
+    # 1. Rewriting an existing qid in-place on shared_pq containing holdout rows MUST raise ValueError
+    in_place_client = _RealisticJevClient(flip_q_style_for_easy=True)
+    with pytest.raises(ValueError, match="out_features_pq|in-place|frozen_milestone_holdout"):
+        await ensure_candidate_question_features(
+            cand_questions, res_pq, mf_path, shared_pq, in_place_client
+        )
+    assert in_place_client.calls == []
+    assert shared_pq.read_bytes() == shared_bytes_before
+
+    # 2. Isolated out_features_pq leaves shared_pq byte-for-byte untouched & contains only train+val
+    cand_pq = tmp_path / "cand_clef_features.parquet"
+    iso_client = _RealisticJevClient(flip_q_style_for_easy=True)
+    out_p = await ensure_candidate_question_features(
+        cand_questions,
+        res_pq,
+        mf_path,
+        shared_pq,
+        iso_client,
+        out_features_pq=cand_pq,
+    )
+    assert out_p == cand_pq
+    assert shared_pq.read_bytes() == shared_bytes_before
+    # Only rewritten q_style should be re-classified (q_arch reused without extra Clef calls)
+    assert len(iso_client.calls) == len(train_val_ids)
+    assert all(qids == ["q_style"] for _, qids in iso_client.calls)
+
+    cand_df = pd.read_parquet(cand_pq).set_index("task_id")
+    assert set(cand_df.index) == train_val_ids
+    assert set(cand_df.index).isdisjoint(holdout_ids)
+    # Check easy vs hard task probs updated cleanly in cand_pq
+    some_easy = next(tid for tid in train_val_ids if tid not in hard_tids)
+    assert cand_df.at[some_easy, "q__q_style__yes"] == pytest.approx(0.85)
+    assert shared_before_df.at[some_easy, "q__q_style__yes"] == pytest.approx(0.20)
+
+    # 3. evaluate_evolution_gate uses shared_pq for stable_bundle and cand_pq for candidate_bundle
+    stable_dir = tmp_path / "bundles" / "v1_stable"
+    cand_dir = tmp_path / "bundles" / "v2_cand"
+    _write_policy_bundle(stable_dir, policy_version="v1_stable", questions=initial_qs, mode="always_strong")
+    _write_policy_bundle(cand_dir, policy_version="v2_cand", questions=cand_questions, mode="adaptive_good")
+
+    dec = evaluate_evolution_gate(
+        cand_dir,
+        stable_dir,
+        res_pq,
+        shared_pq,
+        mf_path,
+        pricing_path=pricing_path,
+        candidate_features_pq=cand_pq,
+    )
+    assert dec.approved is True
+
+    # 4. Passing shared_pq for candidate_bundle (or cand_pq for stable_bundle) MUST reject hash mismatch!
+    with pytest.raises(ValueError, match="question hash mismatch"):
+        evaluate_evolution_gate(
+            cand_dir,
+            stable_dir,
+            res_pq,
+            shared_pq,
+            mf_path,
+            pricing_path=pricing_path,
+        )
+    with pytest.raises(ValueError, match="question hash mismatch"):
+        evaluate_evolution_gate(
+            cand_dir,
+            stable_dir,
+            res_pq,
+            cand_pq,
+            mf_path,
+            pricing_path=pricing_path,
+            candidate_features_pq=cand_pq,
+        )

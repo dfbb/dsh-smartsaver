@@ -339,19 +339,27 @@ class RolloutController:
                 raise ValueError(
                     "Cannot register candidate before active rollout state is initialized"
                 )
+            registered_sha = self.store.get_candidate_bundle_sha256(clean_version)
+            if registered_sha is not None and registered_sha != clean_sha:
+                raise ValueError(
+                    f"Cannot mutate immutable bundle_sha256 for candidate {clean_version!r}: "
+                    f"registered={registered_sha!r}, got={clean_sha!r}"
+                )
             if state.stable_version == clean_version:
                 raise ValueError(
                     f"Candidate {clean_version!r} is already the active stable_version"
                 )
+            if state.canary_version == clean_version:
+                if registered_sha is None:
+                    self.store.save_candidate_bundle(
+                        clean_version, clean_sha, registered_at=ts
+                    )
+                return
 
             self.store.save_candidate_bundle(
                 clean_version, clean_sha, registered_at=ts
             )
-            rollout_id = (
-                state.rollout_id
-                if state.canary_version == clean_version
-                else f"rollout-{state.stable_version}-{clean_version}-{int(ts * 1000)}"
-            )
+            rollout_id = f"rollout-{state.stable_version}-{clean_version}-{int(ts * 1000)}"
             self.store.set_active_state(
                 ActiveRolloutState(
                     rollout_id=rollout_id,
@@ -453,6 +461,7 @@ class RolloutController:
             canary_sha = self.store.get_candidate_bundle_sha256(canary_ver)
 
             if self.store.is_version_blocked(canary_ver, canary_sha):
+                eff_ts = max(ts, float(state.stage_started_at), float(state.updated_at))
                 self.store.set_active_state(
                     ActiveRolloutState(
                         rollout_id=state.rollout_id,
@@ -460,8 +469,8 @@ class RolloutController:
                         canary_version=None,
                         canary_ratio=0.0,
                         stage="stable",
-                        stage_started_at=ts,
-                        updated_at=ts,
+                        stage_started_at=eff_ts,
+                        updated_at=eff_ts,
                     )
                 )
                 res = TransitionAction(
@@ -472,7 +481,7 @@ class RolloutController:
                     canary_version=None,
                     stage="stable",
                     canary_ratio=0.0,
-                    evaluated_at=ts,
+                    evaluated_at=eff_ts,
                 )
                 self._last_transition = res
                 return res
@@ -508,6 +517,7 @@ class RolloutController:
             if breaker_reasons:
                 reason = ";".join(breaker_reasons)
                 resolved_sha = canary_sha or f"unregistered:{canary_ver}"
+                eff_ts = max(ts, float(state.stage_started_at), float(state.updated_at))
                 self.store.set_active_state(
                     ActiveRolloutState(
                         rollout_id=state.rollout_id,
@@ -515,12 +525,12 @@ class RolloutController:
                         canary_version=None,
                         canary_ratio=0.0,
                         stage="stable",
-                        stage_started_at=ts,
-                        updated_at=ts,
+                        stage_started_at=eff_ts,
+                        updated_at=eff_ts,
                     )
                 )
                 self.store.block_version(
-                    canary_ver, resolved_sha, reason=reason, blocked_at=ts
+                    canary_ver, resolved_sha, reason=reason, blocked_at=eff_ts
                 )
                 res = TransitionAction(
                     action="rollback_and_block",
@@ -530,7 +540,7 @@ class RolloutController:
                     canary_version=None,
                     stage="stable",
                     canary_ratio=0.0,
-                    evaluated_at=ts,
+                    evaluated_at=eff_ts,
                     canary_metrics=canary_metrics,
                     stable_metrics=stable_metrics,
                 )
@@ -551,14 +561,15 @@ class RolloutController:
                 and canary_metrics.sessions >= t.canary20_min_sessions
                 and elapsed_sec >= t.canary20_min_hours * 3600.0
             ):
+                eff_ts = max(ts, float(state.stage_started_at), float(state.updated_at))
                 next_state = ActiveRolloutState(
                     rollout_id=state.rollout_id,
                     stable_version=state.stable_version,
                     canary_version=canary_ver,
                     canary_ratio=0.50,
                     stage="canary_50",
-                    stage_started_at=ts,
-                    updated_at=ts,
+                    stage_started_at=eff_ts,
+                    updated_at=eff_ts,
                 )
                 self.store.set_active_state(next_state)
                 res = TransitionAction(
@@ -569,7 +580,7 @@ class RolloutController:
                     canary_version=next_state.canary_version,
                     stage=next_state.stage,
                     canary_ratio=next_state.canary_ratio,
-                    evaluated_at=ts,
+                    evaluated_at=eff_ts,
                     canary_metrics=canary_metrics,
                     stable_metrics=stable_metrics,
                 )
@@ -581,14 +592,15 @@ class RolloutController:
                 and canary_metrics.sessions >= t.canary50_min_sessions
                 and elapsed_sec >= t.canary50_min_hours * 3600.0
             ):
+                eff_ts = max(ts, float(state.stage_started_at), float(state.updated_at))
                 next_state = ActiveRolloutState(
                     rollout_id=state.rollout_id,
                     stable_version=canary_ver,
                     canary_version=None,
                     canary_ratio=0.0,
                     stage="stable",
-                    stage_started_at=ts,
-                    updated_at=ts,
+                    stage_started_at=eff_ts,
+                    updated_at=eff_ts,
                 )
                 self.store.set_active_state(next_state)
                 res = TransitionAction(
@@ -599,7 +611,7 @@ class RolloutController:
                     canary_version=None,
                     stage=next_state.stage,
                     canary_ratio=0.0,
-                    evaluated_at=ts,
+                    evaluated_at=eff_ts,
                     canary_metrics=canary_metrics,
                     stable_metrics=stable_metrics,
                 )

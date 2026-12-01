@@ -30,8 +30,9 @@ Diagnose systematic routing failures and cache waste, then propose a targeted re
    - Every question MUST be answerable solely from the user request / routing packet **before** execution.
    - **NEVER** reference post-execution properties (tool errors, retries, latency, output tokens, or patch outcomes).
 3. **Incremental Feature Hygiene:**
-   - Keep existing high-signal questions verbatim (exact `id`, `prompt`, `options`) whenever they do not need changes so `ensure_candidate_question_features(..., merge_existing=True)` only re-classifies added or rewritten questions on `cv_train` + `auto_gate_val`.
-   - When high `"unclear"` mass or repeated `escalated` / `retry_count>=2` failures cluster on a capability boundary, split or sharpen the ambiguous question prompt with concrete inclusion/exclusion cues.
+   - Keep existing high-signal questions verbatim (exact `id`, `prompt`, `options`) whenever they do not need changes so `ensure_candidate_question_features(..., merge_existing=True)` only re-classifies added questions on `cv_train` + `auto_gate_val`.
+   - Revising an existing question's wording or options **MUST** use a new versioned `id` (e.g., `q_foo_v2`) **or** be written to an isolated `out_features_pq` (and gated via `evaluate_evolution_gate(..., candidate_features_pq=out_features_pq)`) so frozen `v1` `frozen_milestone_holdout` features in the shared `clef_features.parquet` remain strictly immutable.
+   - When high `"unclear"` mass or repeated `escalated` / `retry_count>=2` failures cluster on a capability boundary, split or sharpen the ambiguous question prompt with concrete inclusion/exclusion cues (using a new versioned `id` or isolated `out_features_pq`).
 4. **Prompt Cache Protection:**
    - Check `cache_hit_ratio`, `cache_break_count`, and `cache_break_wasted_usd` before recommending policy adjustments.
    - Avoid revisions that encourage noisy mid-session model switching or increase `cache_break_count`; document rationale for any suggested `rework_cost_usd` or `critical_question_ids` changes.
@@ -58,7 +59,7 @@ Produce:
 }
 ```
 2. Run the mandatory incremental classification, `cv_train` retraining, `auto_gate_val` evaluation, and blocked-version-aware promotion pipeline:
-   - `ensure_candidate_question_features(..., results_pq, manifest_path, features_pq, jev_client)` (strictly `cv_train` + `auto_gate_val`, 0 `frozen_milestone_holdout`)
+   - `ensure_candidate_question_features(..., results_pq, manifest_path, features_pq, jev_client, out_features_pq=cand_features_pq)` (strictly `cv_train` + `auto_gate_val`, 0 `frozen_milestone_holdout`; never overwrite shared holdout columns for rewritten IDs)
    - `train_and_select_policy(..., out_bundle_dir=candidate_bundle)` (strictly `cv_train`)
-   - `evaluate_evolution_gate(candidate_bundle, stable_bundle, results_pq, features_pq, manifest_path, eval_split="auto_gate_val")`
+   - `evaluate_evolution_gate(candidate_bundle, stable_bundle, results_pq, features_pq, manifest_path, eval_split="auto_gate_val", candidate_features_pq=cand_features_pq)`
    - `promote_if_passed(gate, controller, version, bundle_sha256)` (enters `canary_20` only if `gate.approved` and not in `blocked_versions`)

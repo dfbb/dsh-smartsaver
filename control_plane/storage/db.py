@@ -449,7 +449,12 @@ class SQLiteStore:
         policy_version: str | None,
         since_ts: float,
     ) -> list[dict[str, Any]]:
-        """Fetch telemetry rows in ``[since_ts, +inf)`` attributed to ``bucket``/``policy_version``."""
+        """Fetch telemetry rows in ``[since_ts, +inf)`` using direct SQL bucket/version columns.
+
+        Note: This is a direct bucket lookup helper and does not apply
+        ``resolve_fallback_bucket`` cross-language fallback attribution for
+        unattributed ``sidecar_fallback`` events (see ``RolloutController``).
+        """
         where_filter = (
             "bucket = ?"
             if policy_version is None

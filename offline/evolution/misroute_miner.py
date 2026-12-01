@@ -147,7 +147,7 @@ def _write_json_atomic(data: Mapping[str, Any], out_path: Path) -> None:
     tmp_path = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
     try:
         tmp_path.write_text(
-            json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+            json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
             encoding="utf-8",
         )
         os.replace(tmp_path, dest)
@@ -162,13 +162,13 @@ def mine_misroute_packet(
     out_packet: Path | None = None,
     *,
     since_ts: float | None = None,
-    max_samples: int = 100,
+    max_samples: int | None = 50,
 ) -> MisroutePacketSummary:
     """Mine ``sidecar_routed`` suspected misroutes & cache breaks from SQLite telemetry."""
     if min_new_events < 0:
         raise ValueError(f"min_new_events must be >= 0, got {min_new_events}")
-    if max_samples < 0:
-        raise ValueError(f"max_samples must be >= 0, got {max_samples}")
+    if max_samples is not None and max_samples < 0:
+        raise ValueError(f"max_samples must be >= 0 or None, got {max_samples}")
 
     source_db = Path(db_path)
     if not source_db.is_file():
@@ -255,11 +255,18 @@ def mine_misroute_packet(
             else None
         )
         policy_version = row["policy_version"] or row["rd_policy_version"]
-        clf_cost = (
-            float(row["classifier_cost_usd"])
-            if row["classifier_cost_usd"] is not None
-            else float(row["rd_classifier_cost_usd"] or 0.0)
-        )
+        tel_cost = row["classifier_cost_usd"]
+        rd_cost = row["rd_classifier_cost_usd"]
+        if (
+            tel_cost is not None
+            and math.isfinite(float(tel_cost))
+            and float(tel_cost) > 0.0
+        ):
+            clf_cost = float(tel_cost)
+        elif rd_cost is not None and math.isfinite(float(rd_cost)):
+            clf_cost = float(rd_cost)
+        else:
+            clf_cost = 0.0
 
         suspected_samples.append(
             MisrouteSample(
@@ -297,7 +304,9 @@ def mine_misroute_packet(
         )
     )
     selected_samples = (
-        suspected_samples[:max_samples] if max_samples > 0 else list(suspected_samples)
+        list(suspected_samples)
+        if max_samples is None
+        else suspected_samples[:max_samples]
     )
 
     total_sidecar_events = len(rows)

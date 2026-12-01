@@ -40,11 +40,12 @@ def assign_bucket(
         existing = store.get_session_assignment(rollout_id, session_id)
         if existing is not None:
             if existing.bucket == "canary":
+                existing_sha = store.get_candidate_bundle_sha256(existing.policy_version)
                 canary_valid = (
                     canary_version is not None
                     and canary_ratio > 0.0
                     and existing.policy_version == canary_version
-                    and not store.is_version_blocked(existing.policy_version)
+                    and not store.is_version_blocked(existing.policy_version, existing_sha)
                 )
                 if canary_valid:
                     return ("canary", existing.policy_version)
@@ -61,10 +62,15 @@ def assign_bucket(
                 )
             return ("stable", stable_version)
 
+        canary_sha = (
+            store.get_candidate_bundle_sha256(canary_version)
+            if canary_version is not None
+            else None
+        )
         canary_eligible = (
             canary_version is not None
             and canary_ratio > 0.0
-            and not store.is_version_blocked(canary_version)
+            and not store.is_version_blocked(canary_version, canary_sha)
         )
         if canary_eligible and hash_to_unit_interval(rollout_id, session_id) < canary_ratio:
             assert canary_version is not None

@@ -375,20 +375,36 @@ def create_app(
     engines_lock = threading.RLock()
     store = SQLiteStore(Path(db_path))
     initial_state = _init_rollout_state_if_missing(store, resolved_registry, engines)
-    if (
-        initial_state.canary_version is not None
-        and initial_state.canary_version in engines
-        and not store.is_version_blocked(
-            initial_state.canary_version,
-            engines[initial_state.canary_version].bundle_sha256,
-        )
-        and store.get_candidate_bundle_sha256(initial_state.canary_version) is None
-    ):
-        store.save_candidate_bundle(
-            initial_state.canary_version,
-            engines[initial_state.canary_version].bundle_sha256,
-            registered_at=initial_state.stage_started_at,
-        )
+    if initial_state.canary_version is not None:
+        canary_ver = initial_state.canary_version
+        canary_engine = engines.get(canary_ver)
+        reg_sha = store.get_candidate_bundle_sha256(canary_ver)
+        engine_sha = canary_engine.bundle_sha256 if canary_engine is not None else None
+        if store.is_version_blocked(canary_ver, engine_sha) or (
+            reg_sha is not None and store.is_version_blocked(canary_ver, reg_sha)
+        ):
+            now_ts = max(
+                time.time(),
+                float(initial_state.stage_started_at),
+                float(initial_state.updated_at),
+            )
+            initial_state = store.set_active_state(
+                ActiveRolloutState(
+                    rollout_id=initial_state.rollout_id,
+                    stable_version=initial_state.stable_version,
+                    canary_version=None,
+                    canary_ratio=0.0,
+                    stage="stable",
+                    stage_started_at=now_ts,
+                    updated_at=now_ts,
+                )
+            )
+        elif canary_engine is not None and reg_sha is None:
+            store.save_candidate_bundle(
+                canary_ver,
+                canary_engine.bundle_sha256,
+                registered_at=initial_state.stage_started_at,
+            )
 
     rollout_controller = RolloutController(
         store,
@@ -411,16 +427,18 @@ def create_app(
             and rollout_eval_interval_sec > 0.0
         ):
 
+            def _run_periodic_eval() -> None:
+                if getattr(store, "_closed", False):
+                    return
+                active_state = store.get_active_state()
+                if active_state is not None and active_state.canary_version is not None:
+                    rollout_controller.evaluate_and_transition()
+
             async def _periodic_rollout_eval() -> None:
                 while True:
                     await asyncio.sleep(rollout_eval_interval_sec)
                     try:
-                        active_state = store.get_active_state()
-                        if (
-                            active_state is not None
-                            and active_state.canary_version is not None
-                        ):
-                            rollout_controller.evaluate_and_transition()
+                        await asyncio.to_thread(_run_periodic_eval)
                     except asyncio.CancelledError:
                         raise
                     except Exception:
@@ -761,8 +779,13 @@ def create_app(
             try:
                 active_state = store.get_active_state()
                 if active_state is not None and active_state.canary_version is not None:
-                    eval_ts = (
+                    raw_eval_ts = (
                         float(req.created_at) if req.created_at is not None else time.time()
+                    )
+                    eval_ts = max(
+                        raw_eval_ts,
+                        float(active_state.stage_started_at),
+                        float(active_state.updated_at),
                     )
                     rollout_controller.evaluate_and_transition(now_ts=eval_ts)
             except Exception:

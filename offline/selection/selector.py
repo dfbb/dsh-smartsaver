@@ -310,9 +310,18 @@ async def batch_classify_tasks_with_report(
     if merge_existing and out_path.is_file():
         existing_df, prev_hashes = _read_existing_features_and_hashes(out_path)
         merged_hashes.update(prev_hashes)
-        for qid, cur_sig in current_hashes.items():
+        existing_cols_by_qid: dict[str, set[str]] = {}
+        for col in existing_df.columns:
+            if col.startswith("q__") and "__" in col[3:]:
+                _, qid_part, opt_part = col.split("__", 2)
+                existing_cols_by_qid.setdefault(qid_part, set()).add(opt_part)
+        for q in validated_questions:
+            qid = q.id
+            cur_sig = current_hashes[qid]
             prev_sig = prev_hashes.get(qid)
             if prev_sig is not None and prev_sig != cur_sig:
+                rewritten_qids.add(qid)
+            elif qid in existing_cols_by_qid and existing_cols_by_qid[qid] != set(q.options):
                 rewritten_qids.add(qid)
 
         rewritten_prefixes = tuple(f"q__{qid}__" for qid in rewritten_qids)

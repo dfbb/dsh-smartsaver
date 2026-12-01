@@ -78,6 +78,13 @@ def _as_non_neg_int(value: Any) -> int:
     return int(value)
 
 
+def _redact_error_excerpt(raw: str, auth_token: str) -> str:
+    excerpt = redact_secrets(raw[:300])[0]
+    if auth_token:
+        excerpt = excerpt.replace(auth_token, "[REDACTED]")
+    return excerpt
+
+
 def _build_endpoint_url(base_url: str, llm_type: LlmType) -> str:
     base = base_url.strip().rstrip("/")
     if llm_type == "anthropic_message":
@@ -788,6 +795,15 @@ class MultiProtocolLLMClient:
     ) -> LLMCallResult:
         if not isinstance(raw_json, Mapping):
             raise LLMCallError(f"Expected JSON object from {action.model_id}")
+        if raw_json.get("error") is not None or raw_json.get("type") == "error":
+            err_raw = raw_json.get("error") if raw_json.get("error") is not None else raw_json
+            err_str = (
+                json.dumps(err_raw, ensure_ascii=False, default=str)
+                if isinstance(err_raw, Mapping)
+                else str(err_raw)
+            )
+            excerpt = _redact_error_excerpt(err_str, action.auth_token)
+            raise LLMCallError(f"API error payload from {action.model_id}: {excerpt}")
         usage = raw_json.get("usage") if isinstance(raw_json.get("usage"), Mapping) else {}
 
         if action.llm_type == "anthropic_message":
@@ -802,8 +818,7 @@ class MultiProtocolLLMClient:
                 elif btype == "tool_use":
                     name = str(b.get("name") or "")
                     if name:
-                        raw_inp = b.get("input")
-                        args = dict(raw_inp) if isinstance(raw_inp, Mapping) else {}
+                        args = _parse_tool_arguments(b.get("input"))
                         tool_calls.append(
                             ToolCall(
                                 id=str(b.get("id") or f"tu_{idx}"),
@@ -836,8 +851,16 @@ class MultiProtocolLLMClient:
             )
 
         if action.llm_type == "openai_completion":
-            choices = raw_json.get("choices") if isinstance(raw_json.get("choices"), list) else []
-            first = choices[0] if choices and isinstance(choices[0], Mapping) else {}
+            choices = raw_json.get("choices")
+            if not isinstance(choices, list) or not choices:
+                raise LLMCallError(
+                    f"Missing or empty 'choices' in completion response from {action.model_id}"
+                )
+            first = choices[0]
+            if not isinstance(first, Mapping):
+                raise LLMCallError(
+                    f"Malformed choice entry in completion response from {action.model_id}"
+                )
             msg = first.get("message") if isinstance(first.get("message"), Mapping) else {}
             text = str(msg.get("content")) if isinstance(msg.get("content"), str) else ""
             raw_tcs = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else []
@@ -993,7 +1016,7 @@ class MultiProtocolLLMClient:
         latency_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
 
         if not (200 <= resp.status_code < 300):
-            excerpt = redact_secrets(resp.text[:300])[0].replace(action.auth_token, "[REDACTED]")
+            excerpt = _redact_error_excerpt(resp.text, action.auth_token)
             raise LLMCallError(
                 f"HTTP {resp.status_code} from {action.model_id}: {excerpt}"
             )

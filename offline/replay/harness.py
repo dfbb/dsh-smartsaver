@@ -280,6 +280,10 @@ def _run_subprocess_with_pg_kill(
             stdout, stderr = proc.communicate(timeout=2.0)
         except subprocess.TimeoutExpired:
             proc.kill()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
             stdout, stderr = "", ""
         return True, None, stdout or "", stderr or ""
     finally:
@@ -428,7 +432,10 @@ def _call_sidecar_route(
 
     try:
         if has_route:
-            raw = route_client.route(req)
+            if timeout_sec is not None and _accepts_kwarg(route_client.route, "timeout_sec"):
+                raw = route_client.route(req, timeout_sec=float(timeout_sec))
+            else:
+                raw = route_client.route(req)
             return raw if isinstance(raw, RouteResponse) else RouteResponse.model_validate(raw)
         if has_post:
             payload = req.model_dump(mode="json")
@@ -1160,6 +1167,11 @@ def run_four_baseline_replay(
         raise ValueError(f"repeats must be >= 1, got {repeats}")
     if not tasks:
         raise ValueError("tasks must be non-empty")
+    seen_task_ids: set[str] = set()
+    for task in tasks:
+        if task.task_id in seen_task_ids:
+            raise ValueError(f"Duplicate task_id in replay tasks: {task.task_id!r}")
+        seen_task_ids.add(task.task_id)
 
     selected_arms = list(ALL_REPLAY_ARMS) if arms is None else list(arms)
     if not selected_arms:

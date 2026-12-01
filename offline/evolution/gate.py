@@ -11,6 +11,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 from pydantic import BaseModel, ConfigDict
 
 from control_plane.config_loader.loader import ActionKey, ExecutionAction
@@ -26,7 +27,14 @@ from control_plane.rollout.controller import RolloutController
 from offline.ingest.pipeline import _load_pricing_table, assert_no_split_leakage
 from offline.policy.baselines import _action_to_execution_action
 from offline.policy.trainer import _load_canonical_results, impute_missing_costs
-from offline.selection.selector import batch_classify_tasks, feature_col_name
+from offline.selection.selector import (
+    _HASH_META_KEY,
+    _question_spec_signature,
+    _read_existing_features_and_hashes,
+    _write_features_parquet,
+    batch_classify_tasks,
+    feature_col_name,
+)
 
 _ALLOWED_EVOLUTION_FEATURE_SPLITS: set[str] = {"cv_train", "auto_gate_val"}
 _MAX_EVOLUTION_QUESTIONS = 9
@@ -84,6 +92,55 @@ def validate_evolution_questions(
     return validated
 
 
+def _extract_existing_options_by_qid(df: pd.DataFrame) -> dict[str, set[str]]:
+    opts_by_qid: dict[str, set[str]] = {}
+    for col in df.columns:
+        if col.startswith("q__") and "__" in col[3:]:
+            _, qid_part, opt_part = col.split("__", 2)
+            opts_by_qid.setdefault(qid_part, set()).add(opt_part)
+    return opts_by_qid
+
+
+def _detect_rewritten_question_ids(
+    questions: Sequence[QuestionSpec],
+    existing_df: pd.DataFrame,
+    prev_hashes: Mapping[str, str],
+) -> list[str]:
+    existing_opts = _extract_existing_options_by_qid(existing_df)
+    rewritten: list[str] = []
+    for q in questions:
+        cur_sig = _question_spec_signature(q)
+        prev_sig = prev_hashes.get(q.id)
+        if prev_sig is not None and prev_sig != cur_sig:
+            rewritten.append(q.id)
+        elif q.id in existing_opts and existing_opts[q.id] != set(q.options):
+            rewritten.append(q.id)
+    return rewritten
+
+
+def _verify_parquet_question_hashes(
+    pq_path: Path,
+    questions: Sequence[QuestionSpec],
+    *,
+    label: str,
+) -> None:
+    schema = pq.read_schema(pq_path)
+    if not schema.metadata or _HASH_META_KEY not in schema.metadata:
+        return
+    raw_meta = json.loads(schema.metadata[_HASH_META_KEY].decode("utf-8"))
+    if not isinstance(raw_meta, Mapping):
+        raise ValueError(f"Malformed dsh_question_hashes metadata in {pq_path}")
+    recorded = {str(k): str(v) for k, v in raw_meta.items()}
+    for q in questions:
+        expected_sig = _question_spec_signature(q)
+        recorded_sig = recorded.get(q.id)
+        if recorded_sig != expected_sig:
+            raise ValueError(
+                f"question hash mismatch for {label} question {q.id!r} in {pq_path}: "
+                f"expected {expected_sig}, found {recorded_sig!r}"
+            )
+
+
 async def ensure_candidate_question_features(
     candidate_questions: list[QuestionSpec],
     results_pq: Path,
@@ -91,6 +148,7 @@ async def ensure_candidate_question_features(
     features_pq: Path,
     jev_client: JevDecisionClient,
     *,
+    out_features_pq: Path | None = None,
     clef_chunk_size: int = 9,
     concurrency: int = 4,
     max_attempts: int = 3,
@@ -139,7 +197,44 @@ async def ensure_candidate_question_features(
         selected_task_ids, mf_path, allowed_splits=set(_ALLOWED_EVOLUTION_FEATURE_SPLITS)
     )
 
-    out_features = Path(features_pq)
+    src_features = Path(features_pq)
+    out_features = Path(out_features_pq) if out_features_pq is not None else src_features
+    same_target = out_features.resolve() == src_features.resolve()
+
+    if src_features.is_file():
+        src_df, src_hashes = _read_existing_features_and_hashes(src_features)
+        src_non_allowed = {
+            str(tid).strip() for tid in src_df["task_id"].tolist()
+        } - allowed_set
+        src_rewritten = _detect_rewritten_question_ids(
+            validated_questions, src_df, src_hashes
+        )
+        if same_target and src_non_allowed and src_rewritten:
+            raise ValueError(
+                f"Refusing to overwrite shared features parquet {src_features} in-place for rewritten "
+                f"question id(s) {src_rewritten} because it contains {len(src_non_allowed)} "
+                "non-(cv_train, auto_gate_val) task rows (e.g., frozen_milestone_holdout or discovery); "
+                "pass an isolated out_features_pq or use a new versioned question id such as '<qid>_v2'."
+            )
+        if not same_target and not out_features.is_file():
+            seeded_df = src_df[src_df["task_id"].astype(str).isin(allowed_set)].copy()
+            if not seeded_df.empty:
+                _write_features_parquet(seeded_df, src_hashes, out_features)
+
+    if not same_target and out_features.is_file():
+        tgt_df, tgt_hashes = _read_existing_features_and_hashes(out_features)
+        tgt_non_allowed = {
+            str(tid).strip() for tid in tgt_df["task_id"].tolist()
+        } - allowed_set
+        tgt_rewritten = _detect_rewritten_question_ids(
+            validated_questions, tgt_df, tgt_hashes
+        )
+        if tgt_non_allowed and tgt_rewritten:
+            raise ValueError(
+                f"Refusing to overwrite {out_features} in-place for rewritten question id(s) "
+                f"{tgt_rewritten} because it contains {len(tgt_non_allowed)} non-(cv_train, auto_gate_val) rows"
+            )
+
     with tempfile.TemporaryDirectory(prefix="smartsaver_evo_feat_") as tmp_dir:
         filtered_pq = Path(tmp_dir) / "filtered_train_val.parquet"
         filtered_df.to_parquet(filtered_pq, index=False)
@@ -306,6 +401,7 @@ def evaluate_evolution_gate(
     min_utility_gain: float = 0.01,
     *,
     pricing_path: Path | None = None,
+    candidate_features_pq: Path | None = None,
     local_regression_pq: Path | None = None,
     local_regression_features_pq: Path | None = None,
     max_accuracy_drop_pp: float = 0.0,
@@ -354,7 +450,20 @@ def evaluate_evolution_gate(
 
     eval_dfs = [val_df]
     eval_task_ids = list(present_val_ids)
-    feat_df = pd.read_parquet(features_pq)
+    stable_feat_pq = Path(features_pq)
+    cand_feat_pq = (
+        Path(candidate_features_pq)
+        if candidate_features_pq is not None
+        else stable_feat_pq
+    )
+    _verify_parquet_question_hashes(stable_feat_pq, stable_engine.questions, label="stable")
+    _verify_parquet_question_hashes(cand_feat_pq, cand_engine.questions, label="candidate")
+    stable_feat_df = pd.read_parquet(stable_feat_pq)
+    cand_feat_df = (
+        stable_feat_df
+        if cand_feat_pq.resolve() == stable_feat_pq.resolve()
+        else pd.read_parquet(cand_feat_pq)
+    )
 
     if local_regression_pq is not None:
         local_df = _load_canonical_results(local_regression_pq)
@@ -383,8 +492,20 @@ def evaluate_evolution_gate(
             eval_dfs.append(local_df)
             eval_task_ids = sorted(set(eval_task_ids) | set(local_tids))
             if local_regression_features_pq is not None:
-                local_feat_df = pd.read_parquet(local_regression_features_pq)
-                feat_df = pd.concat([feat_df, local_feat_df], ignore_index=True)
+                local_feat_path = Path(local_regression_features_pq)
+                _verify_parquet_question_hashes(
+                    local_feat_path,
+                    stable_engine.questions,
+                    label="stable_local_regression",
+                )
+                _verify_parquet_question_hashes(
+                    local_feat_path,
+                    cand_engine.questions,
+                    label="candidate_local_regression",
+                )
+                local_feat_df = pd.read_parquet(local_feat_path)
+                stable_feat_df = pd.concat([stable_feat_df, local_feat_df], ignore_index=True)
+                cand_feat_df = pd.concat([cand_feat_df, local_feat_df], ignore_index=True)
 
     eval_df = pd.concat(eval_dfs, ignore_index=True)
     effective_pricing = pricing_override or stable_engine.pricing or cand_engine.pricing
@@ -405,8 +526,8 @@ def evaluate_evolution_gate(
         index="task_id", columns="action_key_str", values="cost_usd", aggfunc="mean"
     ).reindex(eval_task_ids)
 
-    cand_probs = _extract_probs_for_bundle(feat_df, eval_task_ids, cand_engine.questions)
-    stable_probs = _extract_probs_for_bundle(feat_df, eval_task_ids, stable_engine.questions)
+    cand_probs = _extract_probs_for_bundle(cand_feat_df, eval_task_ids, cand_engine.questions)
+    stable_probs = _extract_probs_for_bundle(stable_feat_df, eval_task_ids, stable_engine.questions)
 
     cand_pass, cand_mean_cost, cand_cps = _evaluate_bundle_deterministically(
         engine=cand_engine,
@@ -490,6 +611,11 @@ def promote_if_passed(
     now_ts: float | None = None,
 ) -> bool:
     """Register candidate into ``canary_20`` only when ``gate.approved`` and SHA-256 matches."""
+    if gate.eval_split != "auto_gate_val":
+        raise ValueError(
+            f"leakage: cannot promote evolution decision evaluated on {gate.eval_split!r}; "
+            "only 'auto_gate_val' is permitted"
+        )
     if not gate.approved:
         return False
 

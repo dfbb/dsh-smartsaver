@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import sqlite3
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -18,7 +20,7 @@ from control_plane.config_loader.loader import LoadedConfig, load_config
 from control_plane.jev_client.client import DecisionResult, QuestionSpec
 from control_plane.jev_client.questions import compute_questions_sha256
 from control_plane.policy_engine.engine import compute_bundle_sha256
-from control_plane.rollout.bucketer import hash_to_unit_interval
+from control_plane.rollout.bucketer import assign_bucket, hash_to_unit_interval
 from control_plane.rollout.controller import (
     RolloutController,
     RolloutThresholds,
@@ -1073,3 +1075,206 @@ async def test_real_plugin_sidecar_fallback_telemetry_attributed_via_assignments
         assert res_dir.canary_metrics.error_count == 2
     finally:
         store2.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_cleans_blocked_sha_canary_and_bucketer_checks_sha(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(_SAMPLE_CONFIG_YAML, encoding="utf-8")
+    cfg = load_config(
+        cfg_path,
+        env={
+            "DEEPSEEK_TOKEN": "ds",
+            "CLAUDE_TOKEN": "cl",
+            "GPT_TOKEN": "gp",
+            "CLOUDFLARE_TOKEN": "cf",
+            "CLOUDFLARE_AI_URL": "https://cf.example/ai/run/",
+        },
+    )
+    reg_dir = tmp_path / "registry"
+    _build_bundle(reg_dir / "v1", "v1")
+    retagged_sha = _build_bundle(reg_dir / "v_bad_retagged", "v_bad_retagged")
+
+    db_path = tmp_path / "startup_blocked.sqlite"
+    store = SQLiteStore(db_path)
+    store.block_version("v_bad_orig", retagged_sha, reason="cache_collapse", blocked_at=50.0)
+    store.set_active_state(
+        ActiveRolloutState(
+            rollout_id="rollout-blocked",
+            stable_version="v1",
+            canary_version="v_bad_retagged",
+            canary_ratio=0.20,
+            stage="canary_20",
+            stage_started_at=60.0,
+            updated_at=60.0,
+        )
+    )
+    store.save_session_assignment(
+        "rollout-blocked", "sticky-can-sess", "canary", "v_bad_retagged", assigned_at=61.0
+    )
+    store.save_candidate_bundle("v_bad_retagged", retagged_sha, registered_at=60.0)
+
+    # assign_bucket must NOT assign canary when canary's registered SHA is blocked under another version
+    b_sticky, v_sticky = assign_bucket(
+        store,
+        session_id="sticky-can-sess",
+        rollout_id="rollout-blocked",
+        stable_version="v1",
+        canary_version="v_bad_retagged",
+        canary_ratio=1.0,
+    )
+    assert (b_sticky, v_sticky) == ("stable", "v1")
+
+    b_new, v_new = assign_bucket(
+        store,
+        session_id="fresh-can-sess",
+        rollout_id="rollout-blocked",
+        stable_version="v1",
+        canary_version="v_bad_retagged",
+        canary_ratio=1.0,
+    )
+    assert (b_new, v_new) == ("stable", "v1")
+    store.close()
+
+    # Startup create_app must reset rollout_state cleanly back to stable!
+    app = create_app(
+        cfg,
+        reg_dir,
+        db_path,
+        jev_client=_StubJevClient(),  # type: ignore[arg-type]
+        auto_evaluate_rollout=False,
+    )
+    async with _asgi_client(app) as client:
+        st = await client.get("/v1/status")
+        assert st.status_code == 200
+        sd = st.json()
+        assert sd["rollout"]["stable_version"] == "v1"
+        assert sd["rollout"]["canary_version"] is None
+        assert sd["rollout"]["canary_ratio"] == 0.0
+        assert sd["rollout"]["stage"] == "stable"
+    reopened = SQLiteStore(db_path)
+    try:
+        persisted = reopened.get_active_state()
+        assert persisted is not None
+        assert persisted.canary_version is None
+        assert persisted.stage == "stable"
+    finally:
+        reopened.close()
+
+
+def test_register_candidate_idempotent_in_canary_50_and_forbids_sha_mutation(tmp_path: Path) -> None:
+    store, ctrl = _make_rollout_env(
+        tmp_path, stable="v1", canary="v2", ratio=0.50, started_at=500.0, canary_sha="sha-v2"
+    )
+    try:
+        before = store.get_active_state()
+        assert before is not None
+        assert before.stage == "canary_50"
+        assert before.canary_ratio == pytest.approx(0.50)
+        assert before.stage_started_at == pytest.approx(500.0)
+
+        # Duplicate register_candidate with same SHA on canary_50 must be an idempotent no-op!
+        ctrl.register_candidate("v2", bundle_sha256="sha-v2", now_ts=900.0)
+        after = store.get_active_state()
+        assert after == before
+
+        # Different SHA for an already-registered version must raise ValueError!
+        with pytest.raises(ValueError, match="immutable|bundle_sha256"):
+            ctrl.register_candidate("v2", bundle_sha256="sha-v2-mutated", now_ts=950.0)
+        assert store.get_candidate_bundle_sha256("v2") == "sha-v2"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_delayed_telemetry_never_regresses_timestamps_and_periodic_eval_offloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Direct controller rollback with now_ts < stage_started_at preserves monotonic timestamps.
+    store, ctrl = _make_rollout_env(
+        tmp_path / "direct_mono", stable="v1", canary="v2", ratio=0.20, started_at=1000.0
+    )
+    try:
+        _seed_bucket(store, "stable", n=10, misroutes=0, cost=0.05, cache_hit=0.80, created_at=1005.0)
+        _seed_bucket(store, "canary", n=10, misroutes=4, cost=0.05, cache_hit=0.80, created_at=1006.0)
+        tx = ctrl.evaluate_and_transition(now_ts=500.0)
+        assert tx.action == "rollback_and_block"
+        st = store.get_active_state()
+        assert st is not None
+        assert st.stage_started_at >= 1000.0
+        assert st.updated_at >= 1000.0
+        blocked = store.list_blocked_versions()
+        assert len(blocked) == 1
+        assert blocked[0]["blocked_at"] >= 1000.0
+    finally:
+        store.close()
+
+    # 2. FastAPI POST /v1/telemetry with delayed created_at < stage_started_at triggers monotonic rollback.
+    app, v2_sha = _make_api_app(tmp_path / "api_mono", auto_evaluate_rollout=True)
+    app_store: SQLiteStore = app.state.store
+    app.state.rollout_controller.register_candidate("v2", bundle_sha256=v2_sha, now_ts=1000.0)
+    _seed_bucket(app_store, "stable", n=10, misroutes=0, cost=0.05, cache_hit=0.80, created_at=1005.0)
+    _seed_bucket(app_store, "canary", n=10, misroutes=4, cost=0.05, cache_hit=0.80, created_at=1006.0)
+
+    async with _asgi_client(app) as client:
+        resp = await client.post(
+            "/v1/telemetry",
+            json={
+                "trace_id": "delayed-tr",
+                "session_id": "delayed-sess",
+                "policy_version": "v1",
+                "bucket": "stable",
+                "route_source": "sidecar_routed",
+                "selected_model": "claude-opus-5-5",
+                "created_at": 400.0,
+            },
+        )
+        assert resp.status_code == 202
+        st_post = app_store.get_active_state()
+        assert st_post is not None
+        assert st_post.canary_version is None
+        assert st_post.stage_started_at >= 1000.0
+        assert st_post.updated_at >= 1000.0
+        assert app_store.list_blocked_versions()[0]["blocked_at"] >= 1000.0
+
+    # 3. _periodic_rollout_eval must execute in a worker thread (not on the asyncio event-loop thread).
+    cfg_path = tmp_path / "cfg_periodic.yaml"
+    cfg_path.write_text(_SAMPLE_CONFIG_YAML, encoding="utf-8")
+    cfg = load_config(
+        cfg_path,
+        env={
+            "DEEPSEEK_TOKEN": "ds",
+            "CLAUDE_TOKEN": "cl",
+            "GPT_TOKEN": "gp",
+            "CLOUDFLARE_TOKEN": "cf",
+            "CLOUDFLARE_AI_URL": "https://cf.example/ai/run/",
+        },
+    )
+    reg_dir = tmp_path / "reg_periodic"
+    _build_bundle(reg_dir / "v1", "v1")
+    v2_p_sha = _build_bundle(reg_dir / "v2", "v2")
+    app_p = create_app(
+        cfg,
+        reg_dir,
+        tmp_path / "periodic.sqlite",
+        jev_client=_StubJevClient(),  # type: ignore[arg-type]
+        auto_evaluate_rollout=True,
+        rollout_eval_interval_sec=0.02,
+    )
+    app_p.state.rollout_controller.register_candidate("v2", bundle_sha256=v2_p_sha, now_ts=10.0)
+    main_tid = threading.get_ident()
+    eval_tids: list[int] = []
+    orig_eval = app_p.state.rollout_controller.evaluate_and_transition
+
+    def _spy_eval(*args: Any, **kwargs: Any) -> TransitionAction:
+        eval_tids.append(threading.get_ident())
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(app_p.state.rollout_controller, "evaluate_and_transition", _spy_eval)
+    async with _asgi_client(app_p):
+        for _ in range(25):
+            if eval_tids:
+                break
+            await asyncio.sleep(0.02)
+    assert eval_tids
+    assert all(tid != main_tid for tid in eval_tids)

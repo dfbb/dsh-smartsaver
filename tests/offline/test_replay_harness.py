@@ -26,6 +26,8 @@ from offline.replay.harness import (
     AttemptRecord,
     ReplayReport,
     ReplayTask,
+    _populate_sandbox,
+    _run_subprocess_with_pg_kill,
     load_replay_tasks,
     run_four_baseline_replay,
 )
@@ -1495,3 +1497,201 @@ def test_adaptive_router_intra_turn_fallback_sanitizes_before_calling_cand_and_d
     assert rec.passed is True
     assert rec.cache_break_count == 1
     assert rec.models_used == ["claude-opus-5-5|max", "gpt-6.2-sol|null"]
+
+
+def test_http_200_error_payload_empty_choices_and_client_edge_cases(tmp_path: Path) -> None:
+    cfg = _make_mock_config(tmp_path)
+    by_key = {(a.model_id, a.thinking): a for a in cfg.execution_actions}
+    opus_max = by_key[("claude-opus-5-5", "max")]
+    flash = by_key[("deepseek-flash", None)]
+    resp_action = ExecutionAction(
+        model_id="gpt-6.2-sol",
+        thinking=None,
+        base_url="https://sudocode.run",
+        auth_token="",
+        llm_type="openai_response",
+        max_output_tokens=1024,
+        model_family="gpt",
+        endpoint_family="sudocode.run:openai_response",
+    )
+
+    # 1. HTTP 200 error bodies & empty choices must raise LLMCallError (redacting secrets) and NOT return empty text
+    def _error_200_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/v1/messages"):
+            body = json.loads(request.content.decode("utf-8"))
+            if "string-tool-input" in json.dumps(body.get("messages", [])):
+                return httpx.Response(
+                    200,
+                    json={
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": "tu_str",
+                                "name": "read_file",
+                                "input": '{"path": "app.py"}',
+                            }
+                        ],
+                        "usage": {"input_tokens": 10, "output_tokens": 5},
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"type": "error", "error": {"message": "cl-secret-token-xyz overloaded"}},
+            )
+        if url.endswith("/v1/chat/completions"):
+            body = json.loads(request.content.decode("utf-8"))
+            if body.get("messages") and body["messages"][0].get("content") == "empty-choices":
+                return httpx.Response(200, json={"choices": [], "usage": {"prompt_tokens": 10}})
+            return httpx.Response(
+                200,
+                json={"error": {"message": "rate_limit ds-secret-token-xyz"}},
+            )
+        if url.endswith("/v1/responses"):
+            return httpx.Response(500, text="upstream failed")
+        return httpx.Response(404)
+
+    with MultiProtocolLLMClient(
+        cfg,
+        pricing_path=_REAL_PRICING_JSON,
+        transport=httpx.MockTransport(_error_200_handler),
+    ) as client:
+        with pytest.raises(LLMCallError) as e_anth:
+            client.complete(opus_max, [{"role": "user", "content": "hi"}])
+        assert "cl-secret-token-xyz" not in str(e_anth.value)
+
+        with pytest.raises(LLMCallError) as e_oai_err:
+            client.complete(flash, [{"role": "user", "content": "hi"}])
+        assert "ds-secret-token-xyz" not in str(e_oai_err.value)
+        assert "rate_limit" in str(e_oai_err.value)
+
+        with pytest.raises(LLMCallError, match="choices"):
+            client.complete(flash, [{"role": "user", "content": "empty-choices"}])
+
+        # Empty auth_token must NOT insert [REDACTED] between every character on HTTP 500
+        with pytest.raises(LLMCallError) as e_empty_tok:
+            client.complete(resp_action, [{"role": "user", "content": "hi"}])
+        assert "[REDACTED]" not in str(e_empty_tok.value)
+        assert "upstream failed" in str(e_empty_tok.value)
+
+        # Anthropic tool_use.input as JSON string parses cleanly via _parse_tool_arguments
+        res_str_inp = client.complete(opus_max, [{"role": "user", "content": "string-tool-input"}])
+        assert res_str_inp.tool_calls == [
+            ToolCall(id="tu_str", name="read_file", arguments={"path": "app.py"})
+        ]
+
+    # 2. HTTP 200 error body triggers fallback_chain escalation inside run_four_baseline_replay
+    task = ReplayTask(
+        task_id="t_200_err_fb",
+        setup_files={"out.txt": ""},
+        user_turns=["write ok"],
+        verify_cmd="grep -q '^ok$' out.txt",
+        max_tool_steps_per_turn=3,
+        timeout_sec=10,
+    )
+
+    def _fb_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if str(request.url).endswith("/v1/chat/completions"):
+            return httpx.Response(200, json={"error": {"message": "rate_limit"}})
+        # Fallback to claude-opus-5-5 succeeds!
+        has_tool = any(
+            isinstance(m.get("content"), list)
+            and any(isinstance(b, Mapping) and b.get("type") == "tool_result" for b in m["content"])
+            for m in body.get("messages", [])
+        )
+        if not has_tool:
+            return httpx.Response(
+                200,
+                json={
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tu_fb_w",
+                            "name": "write_file",
+                            "input": {"path": "out.txt", "content": "ok\n"},
+                        }
+                    ],
+                    "usage": {"input_tokens": 50, "output_tokens": 15},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "content": [{"type": "text", "text": "done"}],
+                "usage": {"input_tokens": 60, "output_tokens": 10},
+            },
+        )
+
+    class _FbRouteClient:
+        def __init__(self) -> None:
+            self.seen_timeouts: list[float | None] = []
+
+        def route(self, req: RouteRequest, *, timeout_sec: float | None = None) -> RouteResponse:
+            self.seen_timeouts.append(timeout_sec)
+            return RouteResponse(
+                trace_id="rt-200-err",
+                session_id=req.session_id,
+                route_source="sidecar_routed",
+                selected_model="deepseek-flash",
+                thinking=None,
+                fallback_chain=[FallbackAction(model_id="claude-opus-5-5", thinking="max")],
+                policy_version="v1",
+                bucket="stable",
+                rollout_id="r1",
+                decision_reason="min_expected_loss",
+                clef_called=True,
+                clef_probs={"q1": {"yes": 0.1, "no": 0.85, "unclear": 0.05}},
+                classifier_cost_usd=0.0002,
+                clef_latency_ms=1.0,
+                local_latency_ms=0.5,
+                cache_suppressed_downgrade=False,
+                cache_break=False,
+                expected_cost_usd=0.01,
+                selected_expected_loss=0.02,
+                fallback_triggered=False,
+            )
+
+    fb_route = _FbRouteClient()
+    with MultiProtocolLLMClient(
+        cfg,
+        pricing_path=_REAL_PRICING_JSON,
+        transport=httpx.MockTransport(_fb_handler),
+    ) as client2:
+        rep = run_four_baseline_replay(
+            [task],
+            cfg,
+            sidecar_url="http://mock",
+            repeats=1,
+            llm_client=client2,
+            route_client=fb_route,
+            arms=["adaptive_router"],
+        )
+    assert rep.attempts_log[0].passed is True
+    assert rep.attempts_log[0].models_used == ["deepseek-flash|null", "claude-opus-5-5|max"]
+    assert fb_route.seen_timeouts and all(t is not None and t > 0.0 for t in fb_route.seen_timeouts)
+
+    # 3. Duplicate task_id in run_four_baseline_replay must raise ValueError
+    with pytest.raises(ValueError, match="Duplicate task_id"):
+        run_four_baseline_replay(
+            [task, task],
+            cfg,
+            sidecar_url="http://mock",
+            repeats=1,
+            llm_client=_BriefMockLLM(),
+            arms=["all_flash"],
+        )
+
+
+def test_replay_tasks_all_fail_baseline_before_edits(tmp_path: Path) -> None:
+    tasks = load_replay_tasks(_REAL_TASKS_JSONL)
+    assert len(tasks) == 24
+    for task in tasks:
+        sandbox_dir = tmp_path / task.task_id
+        sandbox_dir.mkdir(parents=True, exist_ok=True)
+        _populate_sandbox(sandbox_dir, task.setup_files)
+        timed_out, rc, _out, _err = _run_subprocess_with_pg_kill(
+            task.verify_cmd, cwd=sandbox_dir, timeout_sec=5.0
+        )
+        assert not timed_out, f"Task {task.task_id} baseline verify_cmd timed out unexpectedly"
+        assert rc != 0, f"Task {task.task_id} passed verify_cmd on untouched setup_files!"
