@@ -154,10 +154,12 @@ class SQLiteStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._tx_depth: int = 0
         self._conn = sqlite3.connect(
             self.db_path,
             check_same_thread=False,
             timeout=5.0,
+            isolation_level=None,
         )
         self._conn.row_factory = sqlite3.Row
         self._finalizer = weakref.finalize(self, self._conn.close)
@@ -170,15 +172,39 @@ class SQLiteStore:
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.execute("PRAGMA foreign_keys=OFF;")
-            with self._conn:
-                self._conn.executescript(_SCHEMA_SQL)
+            self._conn.executescript(_SCHEMA_SQL)
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        """Acquire thread lock and execute an atomic SQLite transaction."""
+        """Acquire thread lock and execute an atomic savepoint-reentrant SQLite transaction."""
         with self._lock:
-            with self._conn:
-                yield self._conn
+            depth = self._tx_depth
+            if depth == 0:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._tx_depth = 1
+                try:
+                    yield self._conn
+                    self._conn.execute("COMMIT")
+                except BaseException:
+                    if self._conn.in_transaction:
+                        self._conn.execute("ROLLBACK")
+                    raise
+                finally:
+                    self._tx_depth = 0
+            else:
+                sp_name = f"sp_{depth}"
+                self._conn.execute(f"SAVEPOINT {sp_name}")
+                self._tx_depth = depth + 1
+                try:
+                    yield self._conn
+                    self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                except BaseException:
+                    if self._conn.in_transaction:
+                        self._conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                        self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                    raise
+                finally:
+                    self._tx_depth = depth
 
     def get_journal_mode(self) -> str:
         """Return the active SQLite journal mode (expected 'wal')."""

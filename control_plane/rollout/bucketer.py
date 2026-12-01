@@ -31,6 +31,8 @@ def assign_bucket(
         raise ValueError("rollout_id must be a non-empty string")
     if not stable_version or not stable_version.strip():
         raise ValueError("stable_version must be a non-empty string")
+    if canary_version is not None and not canary_version.strip():
+        canary_version = None
     if math.isnan(canary_ratio) or not (0.0 <= canary_ratio <= 1.0):
         raise ValueError(f"canary_ratio must be in [0.0, 1.0], got {canary_ratio!r}")
 

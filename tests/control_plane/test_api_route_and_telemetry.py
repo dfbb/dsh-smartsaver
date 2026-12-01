@@ -12,20 +12,25 @@ import httpx
 import joblib
 import numpy as np
 import pytest
+from pydantic import ValidationError
 from sklearn.tree import DecisionTreeClassifier
 
 from control_plane.api.app import create_app
-from control_plane.api.schemas import build_control_plane_v1_schema
+from control_plane.api.schemas import (
+    RouteRequest,
+    TelemetryRequest,
+    build_control_plane_v1_schema,
+)
 from control_plane.config_loader.loader import LoadedConfig, load_config
 from control_plane.jev_client.client import (
     DecisionResult,
     MalformedDecisionError,
     QuestionSpec,
 )
+from control_plane.jev_client.questions import compute_questions_sha256
 from control_plane.policy_engine.engine import compute_bundle_sha256
 from control_plane.rollout.bucketer import assign_bucket
 from control_plane.storage.db import ActiveRolloutState, SQLiteStore
-from offline.selection.selector import compute_questions_sha256
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _REAL_V1_BUNDLE = _REPO_ROOT / "data" / "registry" / "v1"
@@ -310,6 +315,7 @@ async def test_route_fail_closed_on_attachment_or_clipped_packet_without_calling
         assert d1["thinking"] == "max"
         assert d1["decision_reason"] == "fail_closed_attachment"
         assert d1["clef_called"] is False
+        assert d1["fallback_triggered"] is False
         assert spy_clef.call_count == 0
 
         r2 = await client.post(
@@ -465,6 +471,7 @@ async def test_route_calls_clef_once_persists_all_questions_and_handles_malforme
         )
         assert fb_data["decision_reason"] == "fail_closed_classifier_error"
         assert fb_data["clef_called"] is True
+        assert fb_data["fallback_triggered"] is True
         assert spy_clef.call_count == 3
 
         spy_clef.fail_malformed = False
@@ -474,6 +481,7 @@ async def test_route_calls_clef_once_persists_all_questions_and_handles_malforme
         )
         assert to_resp.status_code == 200
         assert to_resp.json()["decision_reason"] == "fail_closed_classifier_error"
+        assert to_resp.json()["fallback_triggered"] is True
         assert spy_clef.call_count == 4
 
         spy_clef.fail_timeout = False
@@ -867,3 +875,199 @@ def test_main_cli_binds_localhost_and_respects_port_env(
     assert captured["host"] == "127.0.0.1"
     assert captured["port"] == 19790
     assert captured["log_level"] == "info"
+
+    # Empty env var strings fall back cleanly to defaults instead of raising ValueError.
+    monkeypatch.setenv("DSH_SMARTSAVER_PORT", "")
+    monkeypatch.setenv("DSH_SMARTSAVER_MAX_PACKET_TOKENS", "")
+    captured.clear()
+    app_module.main(
+        [
+            "--config",
+            str(cfg_path),
+            "--registry",
+            str(registry_dir),
+            "--db",
+            str(db_path),
+        ]
+    )
+    assert captured["port"] == 18790
+
+
+def test_sqlite_store_nested_transaction_rolls_back_inner_writes(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "nested_tx.sqlite")
+    try:
+        # Outer transaction fails after inner set_active_state -> zero partial commit!
+        with pytest.raises(RuntimeError, match="outer failure"):
+            with store.transaction():
+                store.set_active_state(rollout_id="r-rollback", stable_version="v1")
+                store.save_session_assignment("r-rollback", "s1", "stable", "v1")
+                raise RuntimeError("outer failure")
+
+        assert store.get_active_state() is None
+        assert store.get_session_assignment("r-rollback", "s1") is None
+
+        # Caught inner savepoint failure keeps outer writes intact while rolling back inner writes.
+        with store.transaction():
+            store.set_active_state(rollout_id="r-keep", stable_version="v1")
+            try:
+                with store.transaction():
+                    store.save_session_assignment("r-keep", "s-drop", "stable", "v1")
+                    raise RuntimeError("inner failure")
+            except RuntimeError:
+                pass
+
+        kept = store.get_active_state()
+        assert kept is not None
+        assert kept.rollout_id == "r-keep"
+        assert store.get_session_assignment("r-keep", "s-drop") is None
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_hot_load_corrupt_or_sha_blocked_canary_falls_back_with_accurate_attribution(
+    tmp_path: Path,
+) -> None:
+    # Start app with only v1 preloaded; v2 bundles are hot-loaded at request time.
+    app, _, db_path, registry_dir = _make_test_app(tmp_path, versions=("v1",))
+    store: SQLiteStore = app.state.store
+    now = time.time()
+
+    async with _asgi_client(app) as client:
+        # 1. Corrupt canary bundle (tampered JSON / checksum mismatch) falls back to stable v1 without HTTP 500.
+        corrupt_dir = _build_synthetic_bundle(
+            registry_dir / "v2_corrupt", policy_version="v2_corrupt", n_questions=9
+        )
+        (corrupt_dir / "routing_policy.json").write_text("{bad json", encoding="utf-8")
+        store.set_active_state(
+            ActiveRolloutState(
+                rollout_id="r-corrupt",
+                stable_version="v1",
+                canary_version="v2_corrupt",
+                canary_ratio=1.0,
+                stage="canary_100",
+                stage_started_at=now,
+                updated_at=now,
+            )
+        )
+        r_corrupt = await client.post(
+            "/v1/route", json=_base_route_payload(session_id="sess-hot-corrupt")
+        )
+        assert r_corrupt.status_code == 200
+        d_corrupt = r_corrupt.json()
+        assert d_corrupt["policy_version"] == "v1"
+        assert d_corrupt["bucket"] == "stable"
+        assert "v2_corrupt" not in app.state.engines
+
+        # 2. Version mismatch between directory and manifest falls back safely to stable v1.
+        mismatch_dir = _build_synthetic_bundle(
+            registry_dir / "v2_mismatch", policy_version="v999", n_questions=9
+        )
+        assert mismatch_dir.is_dir()
+        store.set_active_state(
+            ActiveRolloutState(
+                rollout_id="r-mismatch",
+                stable_version="v1",
+                canary_version="v2_mismatch",
+                canary_ratio=1.0,
+                stage="canary_100",
+                stage_started_at=now,
+                updated_at=now,
+            )
+        )
+        r_mismatch = await client.post(
+            "/v1/route", json=_base_route_payload(session_id="sess-hot-mismatch")
+        )
+        assert r_mismatch.status_code == 200
+        assert r_mismatch.json()["policy_version"] == "v1"
+        assert r_mismatch.json()["bucket"] == "stable"
+        assert "v2_mismatch" not in app.state.engines
+        assert "v999" not in app.state.engines
+
+        # 3. Valid canary bundle whose bundle_sha256 is blocked under another version name falls back to stable v1.
+        sha_blocked_dir = _build_synthetic_bundle(
+            registry_dir / "v2_shablocked", policy_version="v2_shablocked", n_questions=9
+        )
+        blocked_sha = json.loads(
+            (sha_blocked_dir / "manifest.json").read_text(encoding="utf-8")
+        )["bundle_sha256"]
+        store.block_version("v2_recalled_alias", blocked_sha, reason="bad_bundle_sha")
+        store.set_active_state(
+            ActiveRolloutState(
+                rollout_id="r-shablocked",
+                stable_version="v1",
+                canary_version="v2_shablocked",
+                canary_ratio=1.0,
+                stage="canary_100",
+                stage_started_at=now,
+                updated_at=now,
+            )
+        )
+        r_sha = await client.post(
+            "/v1/route", json=_base_route_payload(session_id="sess-hot-shablocked")
+        )
+        assert r_sha.status_code == 200
+        d_sha = r_sha.json()
+        assert d_sha["policy_version"] == "v1"
+        assert d_sha["bucket"] == "stable"
+        assert "v2_shablocked" not in app.state.engines
+
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT trace_id, policy_version, bucket FROM routing_decisions"
+        ).fetchall()
+        by_trace = {r[0]: (r[1], r[2]) for r in rows}
+        assert by_trace[d_corrupt["trace_id"]] == ("v1", "stable")
+        assert by_trace[r_mismatch.json()["trace_id"]] == ("v1", "stable")
+        assert by_trace[d_sha["trace_id"]] == ("v1", "stable")
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_sticky_model_without_timestamp_defaults_to_cold_and_seam_polish(
+    tmp_path: Path,
+) -> None:
+    app, spy_clef, _, _ = _make_test_app(tmp_path)
+    async with _asgi_client(app) as client:
+        # Sticky model without seconds_since_last_turn or last_turn_timestamp MUST be treated as cold.
+        resp = await client.post(
+            "/v1/route",
+            json=_base_route_payload(
+                session_id="sess-sticky-no-ts",
+                cache_sticky_model="claude-opus-5-5",
+                cache_sticky_thinking="max",
+                prefix_tokens=20000,
+                expected_new_input_tokens=150,
+                cache_ttl_sec=300.0,
+                last_two_visible_messages=[
+                    {"role": "user", "visible": True, "text": "   ", "content": "fallback content text"},
+                ],
+            ),
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["cache_suppressed_downgrade"] is False
+        assert data["cache_break"] is False
+        assert data["selected_model"] == "deepseek-flash"
+        assert "fallback content text" in spy_clef.calls[-1]["packet_text"]
+
+    # Blank canary_version normalizes cleanly to None in bucketer.
+    store = SQLiteStore(tmp_path / "blank_canary.sqlite")
+    try:
+        assert assign_bucket(store, "sess-1", "r1", "v1", "   ", 1.0) == ("stable", "v1")
+    finally:
+        store.close()
+
+    # Non-finite floats rejected by schemas.
+    with pytest.raises(ValidationError):
+        RouteRequest(session_id="s1", seconds_since_last_turn=float("nan"))
+    with pytest.raises(ValidationError):
+        TelemetryRequest(
+            trace_id="t1",
+            session_id="s1",
+            route_source="sidecar_routed",
+            selected_model="deepseek-flash",
+            execution_cost_usd=float("inf"),
+        )

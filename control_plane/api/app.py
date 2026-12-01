@@ -47,7 +47,7 @@ from control_plane.policy_engine.cache_cost import (
 from control_plane.policy_engine.engine import PolicyEngine, encode_action_key
 from control_plane.privacy.redactor import redact_secrets
 from control_plane.rollout.bucketer import assign_bucket
-from control_plane.storage.db import ActiveRolloutState, SQLiteStore
+from control_plane.storage.db import ActiveRolloutState, BucketName, SQLiteStore
 
 
 def _extract_visible_messages(
@@ -66,10 +66,9 @@ def _extract_visible_messages(
         role = item.role.strip() or "user"
         if role.lower() == "tool":
             continue
-        raw_text = item.text if item.text is not None else item.content
-        if not isinstance(raw_text, str):
-            continue
-        text = raw_text.strip()
+        text = item.text.strip() if isinstance(item.text, str) else ""
+        if not text and isinstance(item.content, str):
+            text = item.content.strip()
         if text:
             cleaned.append((role, text))
     return cleaned[-2:]
@@ -257,7 +256,7 @@ def _build_cache_state(
     elif req.last_turn_timestamp is not None:
         seconds_since = max(0.0, now_ts - float(req.last_turn_timestamp))
     else:
-        seconds_since = 0.0
+        seconds_since = float("inf")
 
     sticky_model_family = req.cache_sticky_model_family or (
         matched.model_family if matched is not None else None
@@ -298,25 +297,49 @@ def _build_fail_closed_fallback_chain(
 def _resolve_engine_for_version(
     engines: dict[str, PolicyEngine],
     engines_lock: threading.RLock,
+    store: SQLiteStore,
     registry_dir: Path,
     version: str,
+    bucket: BucketName,
     pricing: Mapping[str, Mapping[str, float]] | None,
     cache_cfg: CacheControlConfig | None,
     fallback_version: str,
-) -> PolicyEngine:
+) -> tuple[PolicyEngine, str, BucketName]:
     with engines_lock:
         engine = engines.get(version)
         if engine is not None:
-            return engine
+            if (
+                engine.policy_version == version
+                and not store.is_version_blocked(version, engine.bundle_sha256)
+            ):
+                return engine, version, bucket
+            if bucket == "canary" and fallback_version in engines:
+                return engines[fallback_version], fallback_version, "stable"
+
         candidate_dir = Path(registry_dir) / version
         if _is_bundle_dir(candidate_dir):
-            loaded = PolicyEngine.from_bundle(candidate_dir, pricing=pricing, cache_cfg=cache_cfg)
-            engines[loaded.policy_version] = loaded
-            return loaded
+            try:
+                loaded = PolicyEngine.from_bundle(
+                    candidate_dir, pricing=pricing, cache_cfg=cache_cfg
+                )
+                if loaded.policy_version != version:
+                    raise ValueError(
+                        f"Bundle policy_version {loaded.policy_version!r} does not match {version!r}"
+                    )
+                if store.is_version_blocked(version, loaded.bundle_sha256):
+                    raise ValueError(
+                        f"Bundle {version!r} (sha256={loaded.bundle_sha256}) is blocked"
+                    )
+                engines[loaded.policy_version] = loaded
+                return loaded, version, bucket
+            except Exception:
+                if bucket != "canary":
+                    raise
+
         fallback = engines.get(fallback_version)
         if fallback is None:
             raise KeyError(f"Unknown policy version {version!r}")
-        return fallback
+        return fallback, fallback_version, "stable"
 
 
 def create_app(
@@ -440,7 +463,7 @@ def create_app(
             cache_break=cache_break,
             expected_cost_usd=float(anchor_cost),
             selected_expected_loss=float(selected_loss),
-            fallback_triggered=False,
+            fallback_triggered=(reason == "fail_closed_classifier_error"),
         )
 
     @app.post("/v1/route", response_model=RouteResponse)
@@ -463,11 +486,13 @@ def create_app(
             canary_version=state.canary_version,
             canary_ratio=state.canary_ratio,
         )
-        engine = _resolve_engine_for_version(
+        engine, policy_version, bucket = _resolve_engine_for_version(
             engines,
             engines_lock,
+            store,
             resolved_registry,
             policy_version,
+            bucket,
             pricing,
             cache_cfg,
             state.stable_version,
@@ -713,27 +738,27 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Run local dsh-smartsaver FastAPI sidecar.")
     parser.add_argument(
         "--host",
-        default=os.environ.get("DSH_SMARTSAVER_HOST", "127.0.0.1"),
+        default=os.environ.get("DSH_SMARTSAVER_HOST") or "127.0.0.1",
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=int(os.environ.get("DSH_SMARTSAVER_PORT", "18790")),
+        default=int(os.environ.get("DSH_SMARTSAVER_PORT") or "18790"),
     )
     parser.add_argument(
         "--config",
         type=Path,
-        default=Path(os.environ.get("DSH_SMARTSAVER_CONFIG", "docs/config.yaml")),
+        default=Path(os.environ.get("DSH_SMARTSAVER_CONFIG") or "docs/config.yaml"),
     )
     parser.add_argument(
         "--registry",
         type=Path,
-        default=Path(os.environ.get("DSH_SMARTSAVER_REGISTRY", "data/registry")),
+        default=Path(os.environ.get("DSH_SMARTSAVER_REGISTRY") or "data/registry"),
     )
     parser.add_argument(
         "--db",
         type=Path,
-        default=Path(os.environ.get("DSH_SMARTSAVER_DB", "data/control_plane.sqlite")),
+        default=Path(os.environ.get("DSH_SMARTSAVER_DB") or "data/control_plane.sqlite"),
     )
     parser.add_argument(
         "--pricing",
@@ -747,7 +772,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--max-packet-tokens",
         type=int,
-        default=int(os.environ.get("DSH_SMARTSAVER_MAX_PACKET_TOKENS", "4000")),
+        default=int(os.environ.get("DSH_SMARTSAVER_MAX_PACKET_TOKENS") or "4000"),
     )
     args = parser.parse_args(argv)
 

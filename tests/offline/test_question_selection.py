@@ -532,3 +532,81 @@ def test_selector_cli_skip_classify_end_to_end(tmp_path: Path):
     qs, sha = load_frozen_questions(out_q)
     assert 1 <= len(qs) <= 9
     assert len(sha) == 64
+
+
+@pytest.mark.asyncio
+async def test_batch_classify_duck_typed_client_is_open_and_all_nan_feature_column(tmp_path: Path):
+    from control_plane.jev_client import (
+        DecisionResult,
+        compute_questions_sha256 as cp_compute_sha,
+        load_frozen_questions as cp_load_frozen,
+    )
+
+    assert cp_compute_sha is compute_questions_sha256
+    assert cp_load_frozen is load_frozen_questions
+
+    def _ok_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        qids = list(body["questions"].keys())
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    qid: {"yes": 0.6, "no": 0.3, "unclear": 0.1}
+                    for qid in qids
+                }
+            },
+        )
+
+    real_client = JevDecisionClient(_cfg(), transport=httpx.MockTransport(_ok_handler))
+    assert real_client.is_open is False
+    async with real_client:
+        assert real_client.is_open is True
+    assert real_client.is_open is False
+
+    # Minimal duck-typed client without _client, is_open, or __aenter__/__aexit__.
+    class MinimalDuckClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def classify_once(
+            self,
+            packet_text: str,
+            questions: list[QuestionSpec],
+            *,
+            allow_candidate_batch: bool = False,
+        ) -> DecisionResult:
+            self.calls += 1
+            return DecisionResult(
+                probabilities={
+                    q.id: {"yes": 0.6, "no": 0.3, "unclear": 0.1}
+                    for q in questions
+                },
+                latency_ms=1.0,
+                classifier_cost_usd=0.0002,
+                raw_question_count=len(questions),
+            )
+
+    feats_pq, res_pq, mf = _build_synthetic_selection_data(tmp_path, n_tasks=90, n_questions=5)
+    qs = [
+        QuestionSpec(id=f"q{i}", prompt=f"Q{i}?", options=["yes", "no", "unclear"])
+        for i in range(5)
+    ]
+    duck = MinimalDuckClient()
+    duck_out = tmp_path / "duck_features.parquet"
+    rep = await batch_classify_tasks_with_report(
+        res_pq, qs[:2], duck, duck_out, merge_existing=False, concurrency=2  # type: ignore[arg-type]
+    )
+    assert rep.failed_requests == 0
+    assert duck.calls == rep.logical_requests
+
+    # All-NaN feature column during select_top_questions must run cleanly under -W error.
+    feat_df = pd.read_parquet(feats_pq)
+    feat_df["q__q0__yes"] = np.nan
+    nan_feats_pq = tmp_path / "all_nan_col_features.parquet"
+    feat_df.to_parquet(nan_feats_pq, index=False)
+
+    out = select_top_questions(
+        nan_feats_pq, res_pq, mf, qs, max_questions=4, corr_threshold=0.90, seed=42
+    )
+    assert 1 <= len(out.selected_questions) <= 4

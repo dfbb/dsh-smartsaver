@@ -17,7 +17,7 @@ from control_plane.storage.db import BucketName, RouteSource
 class VisibleMessage(BaseModel):
     """Sanitized visible conversation turn; drops reasoning, tool outputs, and attachments."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
     role: str = "user"
     visible: bool = True
@@ -28,7 +28,7 @@ class VisibleMessage(BaseModel):
 class RouteRequest(BaseModel):
     """POST /v1/route payload (strips forbidden fields at validation boundary)."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
     session_id: str
     turn_id: str | None = None
@@ -62,7 +62,7 @@ class RouteRequest(BaseModel):
 class FallbackAction(BaseModel):
     """Single ordered fallback candidate action."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     model_id: str
     thinking: ThinkingMode | None = None
@@ -71,7 +71,7 @@ class FallbackAction(BaseModel):
 class RouteResponse(BaseModel):
     """POST /v1/route authoritative response."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
 
     trace_id: str
     session_id: str
@@ -98,7 +98,7 @@ class RouteResponse(BaseModel):
 class TelemetryRequest(BaseModel):
     """POST /v1/telemetry payload (accepts orphan trace_ids from all route sources)."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
     trace_id: str
     session_id: str
@@ -136,7 +136,7 @@ class TelemetryRequest(BaseModel):
 class TelemetryResponse(BaseModel):
     """POST /v1/telemetry 202 acknowledgement."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
 
     status: Literal["accepted"] = "accepted"
     event_id: int
@@ -146,7 +146,7 @@ class TelemetryResponse(BaseModel):
 class HealthResponse(BaseModel):
     """GET /v1/health response."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
 
     status: Literal["ok"] = "ok"
     schema_version: str = "1.0"
@@ -158,7 +158,7 @@ class HealthResponse(BaseModel):
 class RolloutStateView(BaseModel):
     """Serialized rollout state snapshot."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
 
     rollout_id: str
     stable_version: str
@@ -172,7 +172,7 @@ class RolloutStateView(BaseModel):
 class BlockedVersionView(BaseModel):
     """Serialized blocked version entry."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
 
     version: str
     bundle_sha256: str
@@ -183,7 +183,7 @@ class BlockedVersionView(BaseModel):
 class StatusResponse(BaseModel):
     """GET /v1/status operational snapshot."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
 
     status: Literal["ok"] = "ok"
     schema_version: str = "1.0"

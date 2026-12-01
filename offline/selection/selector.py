@@ -29,6 +29,10 @@ from control_plane.jev_client.client import (
     MalformedDecisionError,
     QuestionSpec,
 )
+from control_plane.jev_client.questions import (
+    compute_questions_sha256,
+    load_frozen_questions,
+)
 from control_plane.privacy.redactor import redact_secrets
 from offline.ingest.pipeline import assert_no_split_leakage
 
@@ -108,19 +112,6 @@ def feature_col_name(question_id: str, option: str) -> str:
     return f"q__{question_id}__{option}"
 
 
-def compute_questions_sha256(questions: Sequence[QuestionSpec]) -> str:
-    """Compute deterministic SHA-256 over the ordered canonical question specs."""
-    payload = [q.model_dump() for q in questions]
-    canonical = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
-
-
 def _question_spec_signature(question: QuestionSpec) -> str:
     canonical = json.dumps(
         question.model_dump(),
@@ -155,37 +146,6 @@ def load_candidate_questions_list(path: Path) -> list[QuestionSpec]:
             raise ValueError(f"Duplicate candidate question id: {spec.id!r}")
         seen_ids.add(spec.id)
     return specs
-
-
-def load_frozen_questions(path: Path) -> tuple[list[QuestionSpec], str]:
-    """Load frozen ``questions.json``, verify SHA-256 checksum, and return (questions, sha256)."""
-    file_path = Path(path)
-    if not file_path.is_file():
-        raise FileNotFoundError(f"Frozen questions file not found: {file_path}")
-    raw = json.loads(file_path.read_text(encoding="utf-8"))
-    if not isinstance(raw, Mapping):
-        raise ValueError(f"Frozen questions file {file_path} must be a JSON object")
-
-    raw_qs = raw.get("questions")
-    if not isinstance(raw_qs, list) or not (1 <= len(raw_qs) <= 9):
-        raise ValueError("Frozen questions JSON must contain 1..9 items under 'questions'")
-
-    questions = [QuestionSpec.model_validate(item) for item in raw_qs]
-    seen_ids: set[str] = set()
-    for q in questions:
-        if q.id in seen_ids:
-            raise ValueError(f"Duplicate frozen question id: {q.id!r}")
-        seen_ids.add(q.id)
-
-    expected_sha = raw.get("questions_sha256")
-    if not isinstance(expected_sha, str) or not expected_sha.strip():
-        raise ValueError("Frozen questions JSON missing non-empty 'questions_sha256'")
-    actual_sha = compute_questions_sha256(questions)
-    if actual_sha != expected_sha:
-        raise ValueError(
-            f"Frozen questions checksum mismatch: expected {expected_sha}, got {actual_sha}"
-        )
-    return questions, expected_sha
 
 
 def write_frozen_questions(selection: SelectionOutput, out_path: Path) -> Path:
@@ -468,7 +428,9 @@ async def batch_classify_tasks_with_report(
         async def _execute_all() -> None:
             await asyncio.gather(*(_run_chunk(tid, chunk) for tid, chunk in work_items))
 
-        if client._client is None:
+        is_open = bool(getattr(client, "is_open", False))
+        has_async_cm = hasattr(client, "__aenter__") and hasattr(client, "__aexit__")
+        if not is_open and has_async_cm:
             async with client:
                 await _execute_all()
         else:
@@ -583,7 +545,9 @@ def _pairwise_question_corr(
     for col_a, col_b in pairs:
         va = feat_df[col_a].to_numpy(dtype=np.float64)
         vb = feat_df[col_b].to_numpy(dtype=np.float64)
-        if np.nanstd(va) > 1e-12 and np.nanstd(vb) > 1e-12:
+        va_fin = va[np.isfinite(va)]
+        vb_fin = vb[np.isfinite(vb)]
+        if len(va_fin) >= 2 and len(vb_fin) >= 2 and np.std(va_fin) > 1e-12 and np.std(vb_fin) > 1e-12:
             compared_non_const = True
             r = _safe_pearson_r(va, vb)
             if abs(r) > best_abs:
@@ -648,7 +612,7 @@ def _eval_question_subset(
         X_tr, X_va = X[tr_idx], X[va_idx]
         y_tr, y_va = y[tr_idx], y[va_idx]
         if has_nans:
-            imputer = SimpleImputer(strategy="median")
+            imputer = SimpleImputer(strategy="median", keep_empty_features=True, fill_value=0.0)
             X_tr = imputer.fit_transform(X_tr)
             X_va = imputer.transform(X_va)
 
@@ -1195,7 +1159,7 @@ def select_top_questions(
         X_outer_tr = np.hstack([X_by_qid[qid][tr_idx] for qid in inner_ids])
         X_outer_va = np.hstack([X_by_qid[qid][va_idx] for qid in inner_ids])
         if np.isnan(X_outer_tr).any() or np.isnan(X_outer_va).any():
-            imp = SimpleImputer(strategy="median")
+            imp = SimpleImputer(strategy="median", keep_empty_features=True, fill_value=0.0)
             X_outer_tr = imp.fit_transform(X_outer_tr)
             X_outer_va = imp.transform(X_outer_va)
 

@@ -354,6 +354,11 @@ class JevDecisionClient:
             kwargs["transport"] = self._transport
         return httpx.AsyncClient(**kwargs)
 
+    @property
+    def is_open(self) -> bool:
+        """Return True when the pooled AsyncClient is currently open."""
+        return self._client is not None and not self._client.is_closed
+
     async def __aenter__(self) -> JevDecisionClient:
         if self._client is None:
             self._client = self._new_async_client()

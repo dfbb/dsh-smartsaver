@@ -466,6 +466,43 @@ def test_thinking_switch_breaks_cache_and_switching_friction_scales():
     assert cross_ep_friction > same_fam_friction > 0.0
 
 
+def test_thinking_switch_breaks_cache_false_holds_exact_sticky_thinking():
+    strong_max, strong_none, _, _, flash = _actions()
+    cfg_keeps = CacheControlConfig(thinking_switch_breaks_cache=False)
+    state = CacheState(
+        sticky_model="claude-opus-5-5",
+        sticky_thinking="none",
+        sticky_model_family="claude",
+        sticky_endpoint_family=strong_none.endpoint_family,
+        prefix_tokens=8000,
+        expected_new_tokens=400,
+        seconds_since_last_turn=20.0,
+    )
+    engine = PolicyEngine.from_mock_scores(
+        {
+            ("claude-opus-5-5", "none"): 0.98,
+            ("claude-opus-5-5", "max"): 0.98,
+            ("deepseek-flash", None): 0.80,
+        },
+        cache_cfg=cfg_keeps,
+    )
+    probs = {"q1": {"yes": 0.1, "no": 0.85, "unclear": 0.05}}
+
+    # Regardless of candidate ordering, exact ("claude-opus-5-5", "none") MUST be held via hysteresis.
+    for candidates in ([strong_none, strong_max, flash], [strong_max, strong_none, flash]):
+        dec = engine.choose(probs, candidates, state, strong_anchor=strong_max)
+        assert dec.selected_model == "claude-opus-5-5"
+        assert dec.thinking == "none"
+        assert dec.decision_reason == "hysteresis_guard_hold"
+        assert dec.cache_break is False
+
+    # Fallback to another warm thinking mode on same model if exact tuple is absent.
+    dec_fb = engine.choose(probs, [strong_max, flash], state, strong_anchor=strong_max)
+    assert dec_fb.selected_model == "claude-opus-5-5"
+    assert dec_fb.thinking == "max"
+    assert dec_fb.cache_break is False
+
+
 def test_critical_unclear_fail_closed_and_no_candidates_fallback():
     strong_max, strong_none, _, _, flash = _actions()
     engine = PolicyEngine.from_mock_scores(
@@ -626,6 +663,7 @@ def test_trainer_reproduces_frozen_policy_deterministically_and_enforces_cv_trai
 
     # Bundle loading, checksum verification, and fast local inference (<5ms).
     engine = PolicyEngine.from_bundle(tmp_path / "b1", pricing=_mock_pricing())
+    assert engine.bundle_sha256 == r1.bundle_sha256
     strong_max, strong_none, sonnet_none, sol, flash = _actions()
     cold_state = CacheState(prefix_tokens=1000, expected_new_tokens=300, seconds_since_last_turn=999.0)
     probs = {
@@ -649,6 +687,28 @@ def test_trainer_reproduces_frozen_policy_deterministically_and_enforces_cv_trai
     (tampered_dir / "routing_policy.json").write_text(json.dumps(policy_json), encoding="utf-8")
     with pytest.raises(ValueError, match="checksum|sha256"):
         PolicyEngine.from_bundle(tampered_dir, pricing=_mock_pricing())
+
+    # Dual SHA-256 check: missing or mismatched bundle_sha256 in either file must reject.
+    for missing_file in ("routing_policy.json", "manifest.json"):
+        bad_dir = tmp_path / f"b1_missing_{missing_file}"
+        bad_dir.mkdir()
+        for item in (tmp_path / "b1").iterdir():
+            (bad_dir / item.name).write_bytes(item.read_bytes())
+        doc = json.loads((bad_dir / missing_file).read_text(encoding="utf-8"))
+        doc["bundle_sha256"] = ""
+        (bad_dir / missing_file).write_text(json.dumps(doc), encoding="utf-8")
+        with pytest.raises(ValueError, match="bundle_sha256"):
+            PolicyEngine.from_bundle(bad_dir, pricing=_mock_pricing())
+
+    mismatch_dir = tmp_path / "b1_mismatch_sha"
+    mismatch_dir.mkdir()
+    for item in (tmp_path / "b1").iterdir():
+        (mismatch_dir / item.name).write_bytes(item.read_bytes())
+    mf_doc = json.loads((mismatch_dir / "manifest.json").read_text(encoding="utf-8"))
+    mf_doc["bundle_sha256"] = "0" * 64
+    (mismatch_dir / "manifest.json").write_text(json.dumps(mf_doc), encoding="utf-8")
+    with pytest.raises(ValueError, match="mismatch"):
+        PolicyEngine.from_bundle(mismatch_dir, pricing=_mock_pricing())
 
 
 def test_baselines_evaluate_four_arms_bootstrap_ci_and_strict_intersection(tmp_path: Path):

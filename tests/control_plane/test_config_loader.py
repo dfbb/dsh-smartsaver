@@ -155,3 +155,56 @@ def test_repo_config_yaml_contains_no_hardcoded_account_id():
     raw = Path("docs/config.yaml").read_text(encoding="utf-8")
     assert "${CLOUDFLARE_AI_URL}" in raw and "${CLOUDFLARE_TOKEN}" in raw
     assert re.search(r"/accounts/[0-9a-fA-F]{32}/", raw) is None
+
+
+def test_expand_env_rejects_whitespace_only_and_zero_secret_echo(tmp_path: Path):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(SAMPLE_YAML, encoding="utf-8")
+
+    # 1. Whitespace-only env var value must fail fast.
+    with pytest.raises(ConfigError, match="CLOUDFLARE_TOKEN"):
+        load_config(
+            cfg,
+            env={
+                "DEEPSEEK_TOKEN": "ds-1",
+                "CLAUDE_TOKEN": "cl-1",
+                "GPT_TOKEN": "gp-1",
+                "CLOUDFLARE_TOKEN": "   \t  ",
+                "CLOUDFLARE_AI_URL": "https://cf.example/ai/run/",
+            },
+        )
+
+    # 2. Partial secret expansion + unexpanded placeholder must NOT echo secret in exception text.
+    secret_cfg = tmp_path / "secret_config.yaml"
+    secret_cfg.write_text(
+        SAMPLE_YAML.replace("${CLOUDFLARE_AI_URL}", "https://cf.example/${SECRET_PART}/${MISSING_PART}"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="unexpanded") as exc_info:
+        load_config(
+            secret_cfg,
+            env={
+                "DEEPSEEK_TOKEN": "ds-1",
+                "CLAUDE_TOKEN": "cl-1",
+                "GPT_TOKEN": "gp-1",
+                "CLOUDFLARE_TOKEN": "cf-1",
+                "SECRET_PART": "super-secret-value-never-leak",
+                "MISSING_PART": "${UNEXPANDED_INNER}",
+            },
+        )
+    assert "super-secret-value-never-leak" not in str(exc_info.value)
+
+    # 3. Real repo docs/config.yaml loads cleanly with env dict.
+    loaded_real = load_config(
+        Path("docs/config.yaml"),
+        env={
+            "DEEPSEEK_TOKEN": "ds-real",
+            "CLAUDE_TOKEN": "cl-real",
+            "GPT_TOKEN": "gp-real",
+            "CLOUDFLARE_TOKEN": "cf-real",
+            "CLOUDFLARE_AI_URL": "https://cf.example/ai/run/",
+        },
+    )
+    assert loaded_real.decision_model.model_id == "clef"
+    assert loaded_real.decision_model.auth_token == "cf-real"
+    assert len(loaded_real.execution_actions) == 9

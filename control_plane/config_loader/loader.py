@@ -79,13 +79,15 @@ def _expand_env(raw_value: object, field_name: str, env_map: Mapping[str, str]) 
     def _replace(match: re.Match[str]) -> str:
         var_name = match.group(1)
         val = env_map.get(var_name)
-        if not val:
+        if val is None or not val.strip():
             raise ConfigError(f"Missing required environment variable {var_name!r} for {field_name!r}")
         return val
 
     expanded = _ENV_PATTERN.sub(_replace, raw_value).strip()
+    if not expanded:
+        raise ConfigError(f"Field {field_name!r} expanded to an empty string")
     if "${" in expanded:
-        raise ConfigError(f"Field {field_name!r} contains unexpanded placeholder: {expanded!r}")
+        raise ConfigError(f"Field {field_name!r} contains unexpanded placeholder")
     return expanded
 
 

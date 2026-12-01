@@ -24,7 +24,7 @@ from control_plane.policy_engine.cache_cost import (
     is_cache_ttl_active,
     is_cheaper_model,
 )
-from offline.selection.selector import load_frozen_questions
+from control_plane.jev_client.questions import load_frozen_questions
 
 _DEFAULT_PRICING_TABLE: dict[str, dict[str, float]] = {
     "deepseek-flash": {"in": 0.15, "cached_in": 0.003, "out": 0.6, "cache_write": 0.15},
@@ -252,6 +252,7 @@ class PolicyEngine:
         rework_cost_usd: float | None = None,
         offline_rework_cost_usd: float = 100.0,
         policy_version: str = "mock",
+        bundle_sha256: str | None = None,
         questions: Sequence[QuestionSpec] = (),
         model_payload: Mapping[str, Any] | None = None,
         mock_scores: Mapping[ActionKey, float] | None = None,
@@ -278,6 +279,7 @@ class PolicyEngine:
         )
         self.offline_rework_cost_usd = float(offline_rework_cost_usd)
         self.policy_version = str(policy_version)
+        self.bundle_sha256: str | None = bundle_sha256
         self.questions: list[QuestionSpec] = list(questions)
         self._model_payload = model_payload
         self._mock_scores = dict(mock_scores) if mock_scores is not None else None
@@ -330,16 +332,19 @@ class PolicyEngine:
         manifest_raw = json.loads(manifest_path.read_text(encoding="utf-8"))
         model_bytes = model_path.read_bytes()
 
-        expected_sha = policy_raw.get("bundle_sha256") or manifest_raw.get("bundle_sha256")
-        if not isinstance(expected_sha, str) or not expected_sha.strip():
-            raise ValueError("Bundle missing non-empty bundle_sha256")
-        if manifest_raw.get("bundle_sha256") != expected_sha:
-            raise ValueError("Bundle manifest.json bundle_sha256 mismatch")
+        policy_sha = policy_raw.get("bundle_sha256")
+        manifest_sha = manifest_raw.get("bundle_sha256")
+        if not isinstance(policy_sha, str) or not policy_sha.strip():
+            raise ValueError("Bundle routing_policy.json missing non-empty bundle_sha256")
+        if not isinstance(manifest_sha, str) or not manifest_sha.strip():
+            raise ValueError("Bundle manifest.json missing non-empty bundle_sha256")
+        if policy_sha != manifest_sha:
+            raise ValueError("Bundle routing_policy.json and manifest.json bundle_sha256 mismatch")
 
         actual_sha = compute_bundle_sha256(policy_raw, questions_sha, model_bytes)
-        if actual_sha != expected_sha:
+        if actual_sha != policy_sha:
             raise ValueError(
-                f"Bundle checksum mismatch: expected {expected_sha}, got {actual_sha}"
+                f"Bundle checksum mismatch: expected {policy_sha}, got {actual_sha}"
             )
 
         model_payload = joblib.load(model_path)
@@ -378,6 +383,7 @@ class PolicyEngine:
             rework_cost_usd=effective_cfg.default_rework_cost_usd,
             offline_rework_cost_usd=float(policy_raw.get("offline_rework_cost_usd", 100.0)),
             policy_version=str(policy_raw.get("policy_version", bdir.name)),
+            bundle_sha256=actual_sha,
             questions=questions,
             model_payload=model_payload,
         )
@@ -579,6 +585,11 @@ class PolicyEngine:
         metrics_by_key: dict[ActionKey, dict[str, Any]] = {}
         sticky_action: ExecutionAction | None = None
         sticky_key: ActionKey | None = None
+        exact_sticky_key: tuple[str, str | None] | None = (
+            (cache_state.sticky_model, cache_state.sticky_thinking)
+            if cache_state.sticky_model is not None
+            else None
+        )
 
         for cand, policy_key in eligible:
             cand_key: ActionKey = (cand.model_id, cand.thinking)
@@ -628,8 +639,12 @@ class PolicyEngine:
                 "cold_exec_loss": cold_exec_loss,
             }
             if is_warm:
-                sticky_action = cand
-                sticky_key = cand_key
+                if exact_sticky_key is not None and cand_key == exact_sticky_key:
+                    sticky_action = cand
+                    sticky_key = cand_key
+                elif sticky_key is None:
+                    sticky_action = cand
+                    sticky_key = cand_key
 
         ranked_keys = sorted(
             metrics_by_key.keys(),
