@@ -149,6 +149,69 @@
       "title": "RolloutStateView",
       "type": "object"
     },
+    "RolloutTransitionView": {
+      "description": "Latest rollout controller evaluation / transition snapshot.",
+      "properties": {
+        "action": {
+          "title": "Action",
+          "type": "string"
+        },
+        "canary_ratio": {
+          "title": "Canary Ratio",
+          "type": "number"
+        },
+        "canary_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Canary Version"
+        },
+        "evaluated_at": {
+          "title": "Evaluated At",
+          "type": "number"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        },
+        "rollout_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rollout Id"
+        },
+        "stable_version": {
+          "title": "Stable Version",
+          "type": "string"
+        },
+        "stage": {
+          "title": "Stage",
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "reason",
+        "stable_version",
+        "stage",
+        "canary_ratio",
+        "evaluated_at"
+      ],
+      "title": "RolloutTransitionView",
+      "type": "object"
+    },
     "RouteRequest": {
       "description": "POST /v1/route payload (strips forbidden fields at validation boundary).",
       "properties": {
@@ -496,6 +559,17 @@
         "execution_action_count": {
           "title": "Execution Action Count",
           "type": "integer"
+        },
+        "last_rollout_transition": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RolloutTransitionView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "loaded_versions": {
           "items": {

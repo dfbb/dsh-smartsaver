@@ -110,6 +110,12 @@ CREATE TABLE IF NOT EXISTS blocked_versions (
 
 CREATE INDEX IF NOT EXISTS idx_blocked_versions_sha
     ON blocked_versions (bundle_sha256);
+
+CREATE TABLE IF NOT EXISTS candidate_registry (
+    version TEXT PRIMARY KEY,
+    bundle_sha256 TEXT NOT NULL,
+    registered_at REAL NOT NULL
+);
 """
 
 
@@ -359,6 +365,128 @@ class SQLiteStore:
                 }
                 for r in rows
             ]
+
+    def save_candidate_bundle(
+        self,
+        version: str,
+        bundle_sha256: str,
+        registered_at: float | None = None,
+    ) -> None:
+        """Persist candidate version-to-bundle_sha256 mapping for atomic rollback blocking."""
+        ts = time.time() if registered_at is None else float(registered_at)
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO candidate_registry (version, bundle_sha256, registered_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(version) DO UPDATE SET
+                    bundle_sha256 = excluded.bundle_sha256,
+                    registered_at = excluded.registered_at
+                """,
+                (version, bundle_sha256, ts),
+            )
+
+    def get_candidate_bundle_sha256(self, version: str) -> str | None:
+        """Fetch persisted bundle_sha256 for ``version`` if registered."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT bundle_sha256 FROM candidate_registry WHERE version = ? LIMIT 1",
+                (version,),
+            ).fetchone()
+            return str(row["bundle_sha256"]) if row is not None else None
+
+    def get_bucket_telemetry_since(
+        self,
+        *,
+        bucket: BucketName,
+        policy_version: str | None,
+        since_ts: float,
+    ) -> list[dict[str, Any]]:
+        """Fetch telemetry rows in ``[since_ts, +inf)`` attributed to ``bucket``/``policy_version``."""
+        where_filter = (
+            "bucket = ?"
+            if policy_version is None
+            else (
+                "((bucket = ? AND (policy_version IS NULL OR policy_version = ?)) "
+                "OR (bucket IS NULL AND policy_version = ?))"
+            )
+        )
+        params: tuple[Any, ...] = (
+            (float(since_ts), bucket)
+            if policy_version is None
+            else (float(since_ts), bucket, policy_version, policy_version)
+        )
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT session_id, policy_version, bucket, route_source,
+                       misroute_suspected, fallback_triggered,
+                       execution_cost_usd, classifier_cost_usd,
+                       cache_hit_ratio, e2e_latency_ms,
+                       clef_error, control_plane_error, created_at
+                FROM telemetry_events
+                WHERE created_at >= ?
+                  AND {where_filter}
+                ORDER BY created_at ASC, id ASC
+                """,
+                params,
+            ).fetchall()
+            return [
+                {
+                    "session_id": str(r["session_id"]),
+                    "policy_version": (
+                        str(r["policy_version"]) if r["policy_version"] is not None else None
+                    ),
+                    "bucket": str(r["bucket"]) if r["bucket"] is not None else None,
+                    "route_source": str(r["route_source"]),
+                    "misroute_suspected": int(r["misroute_suspected"] or 0),
+                    "fallback_triggered": int(r["fallback_triggered"] or 0),
+                    "execution_cost_usd": float(r["execution_cost_usd"] or 0.0),
+                    "classifier_cost_usd": float(r["classifier_cost_usd"] or 0.0),
+                    "cache_hit_ratio": (
+                        float(r["cache_hit_ratio"])
+                        if r["cache_hit_ratio"] is not None
+                        else None
+                    ),
+                    "e2e_latency_ms": (
+                        float(r["e2e_latency_ms"])
+                        if r["e2e_latency_ms"] is not None
+                        else None
+                    ),
+                    "clef_error": int(r["clef_error"] or 0),
+                    "control_plane_error": int(r["control_plane_error"] or 0),
+                    "created_at": float(r["created_at"]),
+                }
+                for r in rows
+            ]
+
+    def get_bucket_routing_latencies_since(
+        self,
+        *,
+        bucket: BucketName,
+        policy_version: str | None,
+        since_ts: float,
+    ) -> list[float]:
+        """Fetch control-plane routing latencies (clef + local ms) for ``bucket`` since ``since_ts``."""
+        version_filter = "" if policy_version is None else "AND policy_version = ?"
+        params: tuple[Any, ...] = (
+            (float(since_ts), bucket)
+            if policy_version is None
+            else (float(since_ts), bucket, policy_version)
+        )
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT (clef_latency_ms + local_latency_ms) AS total_cp_ms
+                FROM routing_decisions
+                WHERE created_at >= ?
+                  AND bucket = ?
+                  {version_filter}
+                ORDER BY created_at ASC
+                """,
+                params,
+            ).fetchall()
+            return [float(r["total_cp_ms"]) for r in rows if r["total_cp_ms"] is not None]
 
     def get_session_assignment(
         self,

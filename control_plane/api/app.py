@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import inspect
 import json
+import logging
 import math
 import os
 import threading
@@ -24,6 +26,7 @@ from control_plane.api.schemas import (
     FallbackAction,
     HealthResponse,
     RolloutStateView,
+    RolloutTransitionView,
     RouteRequest,
     RouteResponse,
     StatusResponse,
@@ -47,7 +50,10 @@ from control_plane.policy_engine.cache_cost import (
 from control_plane.policy_engine.engine import PolicyEngine, encode_action_key
 from control_plane.privacy.redactor import redact_secrets
 from control_plane.rollout.bucketer import assign_bucket
+from control_plane.rollout.controller import RolloutController, RolloutThresholds
 from control_plane.storage.db import ActiveRolloutState, BucketName, SQLiteStore
+
+logger = logging.getLogger(__name__)
 
 
 def _extract_visible_messages(
@@ -351,6 +357,9 @@ def create_app(
     pricing_path: Path | None = None,
     max_packet_tokens: int = 4000,
     cache_cfg: CacheControlConfig | None = None,
+    rollout_thresholds: RolloutThresholds | None = None,
+    auto_evaluate_rollout: bool = True,
+    rollout_eval_interval_sec: float | None = 60.0,
 ) -> FastAPI:
     """Create the local FastAPI Control Plane v1 application."""
     if max_packet_tokens <= 0:
@@ -361,7 +370,26 @@ def create_app(
     engines = _load_bundle_engines(resolved_registry, pricing, cache_cfg)
     engines_lock = threading.RLock()
     store = SQLiteStore(Path(db_path))
-    _init_rollout_state_if_missing(store, resolved_registry, engines)
+    initial_state = _init_rollout_state_if_missing(store, resolved_registry, engines)
+    if (
+        initial_state.canary_version is not None
+        and initial_state.canary_version in engines
+        and not store.is_version_blocked(
+            initial_state.canary_version,
+            engines[initial_state.canary_version].bundle_sha256,
+        )
+        and store.get_candidate_bundle_sha256(initial_state.canary_version) is None
+    ):
+        store.save_candidate_bundle(
+            initial_state.canary_version,
+            engines[initial_state.canary_version].bundle_sha256,
+            registered_at=initial_state.stage_started_at,
+        )
+
+    rollout_controller = RolloutController(
+        store,
+        thresholds=rollout_thresholds or RolloutThresholds(),
+    )
 
     owns_jev_client = jev_client is None
     active_jev_client = (
@@ -372,9 +400,35 @@ def create_app(
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if owns_jev_client:
             await active_jev_client.__aenter__()
+        eval_task: asyncio.Task[None] | None = None
+        if (
+            auto_evaluate_rollout
+            and rollout_eval_interval_sec is not None
+            and rollout_eval_interval_sec > 0.0
+        ):
+
+            async def _periodic_rollout_eval() -> None:
+                while True:
+                    await asyncio.sleep(rollout_eval_interval_sec)
+                    try:
+                        active_state = store.get_active_state()
+                        if (
+                            active_state is not None
+                            and active_state.canary_version is not None
+                        ):
+                            rollout_controller.evaluate_and_transition()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception("Periodic rollout evaluation failed")
+
+            eval_task = asyncio.create_task(_periodic_rollout_eval())
         try:
             yield
         finally:
+            if eval_task is not None:
+                eval_task.cancel()
+                await asyncio.gather(eval_task, return_exceptions=True)
             if owns_jev_client:
                 await active_jev_client.aclose()
             store.close()
@@ -389,6 +443,7 @@ def create_app(
     app.state.config = config
     app.state.jev_client = active_jev_client
     app.state.registry_dir = resolved_registry
+    app.state.rollout_controller = rollout_controller
 
     def _fail_closed_response(
         *,
@@ -686,6 +741,16 @@ def create_app(
             extra=extra_payload or None,
             created_at=req.created_at,
         )
+        if auto_evaluate_rollout:
+            try:
+                active_state = store.get_active_state()
+                if active_state is not None and active_state.canary_version is not None:
+                    eval_ts = (
+                        float(req.created_at) if req.created_at is not None else time.time()
+                    )
+                    rollout_controller.evaluate_and_transition(now_ts=eval_ts)
+            except Exception:
+                logger.exception("Post-telemetry rollout evaluation failed")
         return TelemetryResponse(status="accepted", event_id=event_id, trace_id=req.trace_id)
 
     @app.get("/v1/health", response_model=HealthResponse)
@@ -711,6 +776,21 @@ def create_app(
         with engines_lock:
             loaded_versions = sorted(engines.keys())
         blocked = [BlockedVersionView(**row) for row in store.list_blocked_versions()]
+        last_tx = rollout_controller.last_transition
+        last_tx_view = (
+            RolloutTransitionView(
+                action=last_tx.action,
+                reason=last_tx.reason,
+                rollout_id=last_tx.rollout_id,
+                stable_version=last_tx.stable_version,
+                canary_version=last_tx.canary_version,
+                stage=last_tx.stage,
+                canary_ratio=last_tx.canary_ratio,
+                evaluated_at=last_tx.evaluated_at,
+            )
+            if last_tx is not None
+            else None
+        )
         return StatusResponse(
             status="ok",
             schema_version="1.0",
@@ -728,6 +808,7 @@ def create_app(
             counts=store.get_counts(),
             decision_model_id=config.decision_model.model_id,
             execution_action_count=len(config.execution_actions),
+            last_rollout_transition=last_tx_view,
         )
 
     return app

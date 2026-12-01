@@ -3,6 +3,7 @@
 from control_plane.api.app import create_app, main
 from control_plane.api.schemas import (
     HealthResponse,
+    RolloutTransitionView,
     RouteRequest,
     RouteResponse,
     StatusResponse,
@@ -13,6 +14,7 @@ from control_plane.api.schemas import (
 
 __all__ = [
     "HealthResponse",
+    "RolloutTransitionView",
     "RouteRequest",
     "RouteResponse",
     "StatusResponse",

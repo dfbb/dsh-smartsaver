@@ -180,6 +180,21 @@ class BlockedVersionView(BaseModel):
     reason: str
 
 
+class RolloutTransitionView(BaseModel):
+    """Latest rollout controller evaluation / transition snapshot."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    action: str
+    reason: str
+    rollout_id: str | None = None
+    stable_version: str
+    canary_version: str | None = None
+    stage: str
+    canary_ratio: float
+    evaluated_at: float
+
+
 class StatusResponse(BaseModel):
     """GET /v1/status operational snapshot."""
 
@@ -193,6 +208,7 @@ class StatusResponse(BaseModel):
     counts: dict[str, int]
     decision_model_id: str
     execution_action_count: int
+    last_rollout_transition: RolloutTransitionView | None = None
 
 
 def build_control_plane_v1_schema() -> dict[str, Any]:
