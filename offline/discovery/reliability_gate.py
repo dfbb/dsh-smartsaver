@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import random
+import re
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from pathlib import Path
@@ -340,17 +341,32 @@ def _build_teacher_user_prompt(task_text: str, questions: list[QuestionSpec]) ->
     )
 
 
-async def _classify_task_with_teacher(
+_DEFAULT_TEACHER_MAX_TOKENS = 8192
+_URL_RE = re.compile(r"https?://\S+")
+
+
+def _safe_exc_summary(exc: Exception | None) -> str:
+    """Return a secret-free, single-line exception diagnostic summary."""
+    if exc is None:
+        return "UnknownError"
+    redacted, _ = redact_secrets(str(exc))
+    cleaned = " ".join(_URL_RE.sub("[URL]", redacted).split())
+    if len(cleaned) > 180:
+        cleaned = cleaned[:180].rstrip() + "..."
+    return f"{type(exc).__name__}: {cleaned}" if cleaned else type(exc).__name__
+
+
+async def _classify_teacher_chunk(
     client: httpx.AsyncClient,
     action: ExecutionAction,
     task_text: str,
-    questions: list[QuestionSpec],
+    chunk: list[QuestionSpec],
     *,
     max_attempts: int = 3,
 ) -> dict[str, str]:
-    """Call an Anthropic or OpenAI strong teacher and validate discrete option labels."""
-    user_prompt = _build_teacher_user_prompt(task_text, questions)
-    q_by_id = {q.id: q for q in questions}
+    """Call an Anthropic or OpenAI strong teacher on one chunk and validate option labels."""
+    user_prompt = _build_teacher_user_prompt(task_text, chunk)
+    q_by_id = {q.id: q for q in chunk}
     q_ids = set(q_by_id.keys())
 
     if action.llm_type == "anthropic_message":
@@ -358,7 +374,7 @@ async def _classify_task_with_teacher(
         use_bearer = False
         body: dict[str, Any] = {
             "model": action.model_id,
-            "max_tokens": 4096,
+            "max_tokens": _DEFAULT_TEACHER_MAX_TOKENS,
             "temperature": 0.0,
             "system": _TEACHER_SYSTEM_PROMPT,
             "messages": [{"role": "user", "content": user_prompt}],
@@ -369,7 +385,7 @@ async def _classify_task_with_teacher(
         body = {
             "model": action.model_id,
             "temperature": 0.0,
-            "max_tokens": 4096,
+            "max_tokens": _DEFAULT_TEACHER_MAX_TOKENS,
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": _TEACHER_SYSTEM_PROMPT},
@@ -398,7 +414,7 @@ async def _classify_task_with_teacher(
                 continue
             if resp.status_code in (429, 500, 502, 503, 504):
                 last_exc = RuntimeError(f"Teacher HTTP {resp.status_code}")
-                await asyncio.sleep(0.5 * (attempt + 1))
+                await asyncio.sleep(min(2.0, 0.5 * (attempt + 1)))
                 continue
             if not (200 <= resp.status_code < 300):
                 raise RuntimeError(
@@ -417,21 +433,56 @@ async def _classify_task_with_teacher(
                 choices = data.get("choices") or []
                 raw_text = str(choices[0]["message"]["content"]) if choices else ""
 
-            raw_answers = _extract_answers_json(raw_text, q_ids)
-            return {
-                qid: _normalize_choice(raw_answers[qid], q_by_id[qid].options)
-                for qid in q_by_id
-            }
+            try:
+                raw_answers = _extract_answers_json(raw_text, q_ids)
+                return {
+                    qid: _normalize_choice(raw_answers[qid], q_by_id[qid].options)
+                    for qid in q_by_id
+                }
+            except (ValueError, KeyError, TypeError) as parse_exc:
+                stop_reason = data.get("stop_reason") if isinstance(data, dict) else None
+                if stop_reason == "max_tokens":
+                    raise ValueError(
+                        f"Teacher response truncated at stop_reason=max_tokens ({type(parse_exc).__name__})"
+                    ) from parse_exc
+                raise
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             last_exc = exc
             if attempt + 1 < max_attempts:
-                await asyncio.sleep(0.5 * (attempt + 1))
+                await asyncio.sleep(min(2.0, 0.5 * (attempt + 1)))
                 continue
 
     raise RuntimeError(
         f"Teacher {action.model_id} classification failed after {max_attempts} attempts "
-        f"({type(last_exc).__name__ if last_exc else 'UnknownError'})"
+        f"({_safe_exc_summary(last_exc)})"
     )
+
+
+async def _classify_task_with_teacher(
+    client: httpx.AsyncClient,
+    action: ExecutionAction,
+    task_text: str,
+    questions: list[QuestionSpec],
+    *,
+    teacher_chunk_size: int = 15,
+    max_attempts: int = 3,
+) -> dict[str, str]:
+    """Classify all questions with a strong teacher in bounded chunks."""
+    if teacher_chunk_size < 1:
+        raise ValueError(f"teacher_chunk_size must be positive, got {teacher_chunk_size}")
+
+    labels: dict[str, str] = {}
+    for start in range(0, len(questions), teacher_chunk_size):
+        chunk = questions[start : start + teacher_chunk_size]
+        chunk_labels = await _classify_teacher_chunk(
+            client,
+            action,
+            task_text,
+            chunk,
+            max_attempts=max_attempts,
+        )
+        labels.update(chunk_labels)
+    return labels
 
 
 async def _classify_task_with_clef(
@@ -440,7 +491,7 @@ async def _classify_task_with_clef(
     questions: list[QuestionSpec],
     *,
     clef_chunk_size: int = 9,
-    max_attempts: int = 2,
+    max_attempts: int = 3,
 ) -> dict[str, str]:
     """Run JevDecisionClient in chunks and map each question to its argmax option."""
     if not (1 <= clef_chunk_size <= 60):
@@ -461,10 +512,10 @@ async def _classify_task_with_clef(
                     probs = res.probabilities[q.id]
                     labels[q.id] = max(q.options, key=lambda opt: probs[opt])
                 break
-            except MalformedDecisionError as exc:
+            except (MalformedDecisionError, httpx.HTTPError) as exc:
                 last_exc = exc
                 if attempt + 1 < max_attempts:
-                    await asyncio.sleep(0.5 * (attempt + 1))
+                    await asyncio.sleep(min(2.0, 0.5 * (attempt + 1)))
                     continue
                 raise
         else:  # pragma: no cover - defensive
@@ -483,6 +534,7 @@ async def run_live_reliability_gate(
     min_teacher_agree: float = 0.85,
     min_clef_match: float = 0.80,
     timeout_sec: float = 30.0,
+    teacher_chunk_size: int = 15,
     clef_chunk_size: int = 9,
     max_concurrency: int = 4,
     transport: httpx.AsyncBaseTransport | None = None,
@@ -518,8 +570,20 @@ async def run_live_reliability_gate(
             text = task["task_text"]
             async with semaphore:
                 ta_res, tb_res, cl_res = await asyncio.gather(
-                    _classify_task_with_teacher(http_client, teacher_a_action, text, candidates),
-                    _classify_task_with_teacher(http_client, teacher_b_action, text, candidates),
+                    _classify_task_with_teacher(
+                        http_client,
+                        teacher_a_action,
+                        text,
+                        candidates,
+                        teacher_chunk_size=teacher_chunk_size,
+                    ),
+                    _classify_task_with_teacher(
+                        http_client,
+                        teacher_b_action,
+                        text,
+                        candidates,
+                        teacher_chunk_size=teacher_chunk_size,
+                    ),
                     _classify_task_with_clef(
                         jev_client, text, candidates, clef_chunk_size=clef_chunk_size
                     ),
@@ -574,6 +638,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-teacher-agree", type=float, default=0.85)
     parser.add_argument("--min-clef-match", type=float, default=0.80)
     parser.add_argument("--timeout-sec", type=float, default=30.0)
+    parser.add_argument("--teacher-chunk-size", type=int, default=15)
     parser.add_argument("--clef-chunk-size", type=int, default=9)
     parser.add_argument("--teacher-a-model", type=str, default="claude-opus-5-5")
     parser.add_argument("--teacher-b-model", type=str, default="gpt-6.2-sol")
@@ -637,6 +702,7 @@ def main(argv: list[str] | None = None) -> int:
                 min_teacher_agree=args.min_teacher_agree,
                 min_clef_match=args.min_clef_match,
                 timeout_sec=args.timeout_sec,
+                teacher_chunk_size=args.teacher_chunk_size,
                 clef_chunk_size=args.clef_chunk_size,
             )
         )

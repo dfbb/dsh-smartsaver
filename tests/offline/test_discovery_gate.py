@@ -9,10 +9,12 @@ import pandas as pd
 import pytest
 
 from control_plane.config_loader.loader import DecisionModelConfig, ExecutionAction, LoadedConfig
-from control_plane.jev_client.client import QuestionSpec
+from control_plane.jev_client.client import JevDecisionClient, QuestionSpec
 from offline.discovery.packet import build_discovery_diff_packet, main as packet_main
 from offline.discovery.reliability_gate import (
     ReliabilityReport,
+    _classify_task_with_clef,
+    _classify_task_with_teacher,
     evaluate_label_reliability,
     main as gate_main,
     run_live_reliability_gate,
@@ -521,3 +523,208 @@ def test_sample_discovery_tasks_and_live_gate_chunked_with_mocks(tmp_path: Path)
     assert report.passed_question_ids == [f"q{i}" for i in range(5)]
     # 2 tasks * ceil(30 / 9) = 2 * 4 = 8 Clef calls
     assert clef_calls == 8
+
+
+def test_teacher_chunking_max_tokens_and_safe_diagnostics(tmp_path: Path):
+    """Verify teacher_chunk_size splits 45 questions into 3 chunks with max_tokens=8192."""
+    questions = [
+        QuestionSpec(id=f"q{i}", prompt=f"Capability {i}?", options=["yes", "no", "unclear"])
+        for i in range(45)
+    ]
+    seen_chunks: dict[str, list[list[str]]] = {"claude": [], "gpt": []}
+    seen_max_tokens: dict[str, list[int]] = {"claude": [], "gpt": []}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        body = json.loads(req.content.decode("utf-8"))
+        # Extract embedded JSON payload from user prompt to inspect chunked questions
+        user_content = body["messages"][-1]["content"]
+        payload = json.loads(user_content.split("\n\n", 1)[1])
+        chunk_qids = [item["id"] for item in payload["questions"]]
+        assert 1 <= len(chunk_qids) <= 15
+
+        if url.endswith("/v1/messages"):
+            seen_chunks["claude"].append(chunk_qids)
+            seen_max_tokens["claude"].append(body["max_tokens"])
+            answers = {qid: "yes" for qid in chunk_qids}
+            return httpx.Response(
+                200,
+                json={
+                    "content": [
+                        {"type": "thinking", "thinking": "reasoning trace..."},
+                        {"type": "text", "text": json.dumps({"answers": answers})},
+                    ]
+                },
+            )
+        if url.endswith("/v1/chat/completions"):
+            seen_chunks["gpt"].append(chunk_qids)
+            seen_max_tokens["gpt"].append(body["max_tokens"])
+            answers = {qid: "yes" for qid in chunk_qids}
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": json.dumps({"answers": answers})}}]},
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    claude_action = ExecutionAction(
+        model_id="claude-opus-5-5",
+        thinking="none",
+        base_url="https://sudocode.run",
+        auth_token="sk-ant-secret-token-1234567890",
+        llm_type="anthropic_message",
+        max_output_tokens=None,
+        model_family="claude",
+        endpoint_family="sudocode.run:anthropic_message",
+    )
+    gpt_action = ExecutionAction(
+        model_id="gpt-6.2-sol",
+        thinking=None,
+        base_url="https://sudocode.run",
+        auth_token="sk-proj-secret-token-1234567890",
+        llm_type="openai_completion",
+        max_output_tokens=None,
+        model_family="gpt",
+        endpoint_family="sudocode.run:openai_completion",
+    )
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            res_c = await _classify_task_with_teacher(
+                client,
+                claude_action,
+                "Inspect multi-chunk classification.",
+                questions,
+                teacher_chunk_size=15,
+            )
+            res_g = await _classify_task_with_teacher(
+                client,
+                gpt_action,
+                "Inspect multi-chunk classification.",
+                questions,
+                teacher_chunk_size=15,
+            )
+            return res_c, res_g
+
+    res_c, res_g = asyncio.run(_run())
+    assert len(seen_chunks["claude"]) == 3
+    assert len(seen_chunks["gpt"]) == 3
+    assert all(mt == 8192 for mt in seen_max_tokens["claude"])
+    assert all(mt == 8192 for mt in seen_max_tokens["gpt"])
+    assert set(res_c.keys()) == {f"q{i}" for i in range(45)}
+    assert set(res_g.keys()) == {f"q{i}" for i in range(45)}
+
+    # Also verify failed attempts include safe diagnostic detail without leaking secrets or URLs
+    def failing_handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "stop_reason": "max_tokens",
+                "content": [
+                    {"type": "thinking", "thinking": "long reasoning"},
+                    {
+                        "type": "text",
+                        "text": '{"answers": {"q0": "yes"  # truncated sk-ant-secret-token-1234567890 https://sudocode.run/secret',
+                    },
+                ],
+            },
+        )
+
+    async def _run_fail():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(failing_handler)) as client:
+            await _classify_task_with_teacher(
+                client,
+                claude_action,
+                "Fail with truncated output.",
+                questions[:15],
+                teacher_chunk_size=15,
+                max_attempts=1,
+            )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        asyncio.run(_run_fail())
+    msg = str(exc_info.value)
+    assert "max_tokens" in msg or "ValueError" in msg
+    assert "sk-ant-secret" not in msg
+    assert "https://sudocode.run" not in msg
+
+
+def test_clef_recovers_from_transient_httpx_error_across_chunks():
+    """Verify _classify_task_with_clef retries transient httpx.HTTPError across multi-chunk batches."""
+    questions = [
+        QuestionSpec(id=f"q{i}", prompt=f"Clef Q{i}?", options=["yes", "no", "unclear"])
+        for i in range(12)
+    ]
+    calls = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise httpx.RemoteProtocolError("transient stream reset", request=req)
+        body = json.loads(req.content.decode("utf-8"))
+        qids = list(body["questions"].keys())
+        answers = {
+            qid: {
+                "type": "choice",
+                "choice": "yes",
+                "probabilities": {"yes": 0.85, "no": 0.10, "unclear": 0.05},
+            }
+            for qid in qids
+        }
+        return httpx.Response(200, json={"success": True, "result": {"model": "clef", "answers": answers}})
+
+    cfg = DecisionModelConfig(
+        model_id="clef",
+        base_url="https://cf.example/ai/run/",
+        auth_token="secret-cf",
+        llm_type="openai_response",
+    )
+
+    async def _run():
+        async with JevDecisionClient(
+            cfg,
+            timeout_sec=15.0,
+            transport=httpx.MockTransport(handler),
+        ) as jev_client:
+            return await _classify_task_with_clef(
+                jev_client,
+                "Task text for transient recovery.",
+                questions,
+                clef_chunk_size=9,
+                max_attempts=3,
+            )
+
+    labels = asyncio.run(_run())
+    # Chunk 1 (9 qs) succeeds on call 1; Chunk 2 (3 qs) hits RemoteProtocolError on call 2, recovers on call 3
+    assert calls == 3
+    assert labels == {f"q{i}": "yes" for i in range(12)}
+
+    # Also test direct httpx.HTTPError raised by a client before MalformedDecisionError wrapping
+    class _StubClefClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def classify_once(self, packet_text: str, chunk: list[QuestionSpec], *, allow_candidate_batch: bool = False):
+            self.calls += 1
+            if self.calls == 1:
+                raise httpx.ReadTimeout("transient read timeout")
+            from control_plane.jev_client.client import DecisionResult
+            return DecisionResult(
+                probabilities={q.id: {"yes": 0.9, "no": 0.05, "unclear": 0.05} for q in chunk},
+                latency_ms=10.0,
+                classifier_cost_usd=0.0,
+                raw_question_count=len(chunk),
+            )
+
+    stub = _StubClefClient()
+    stub_labels = asyncio.run(
+        _classify_task_with_clef(
+            stub,  # type: ignore[arg-type]
+            "Task text for direct httpx retry.",
+            questions,
+            clef_chunk_size=9,
+            max_attempts=3,
+        )
+    )
+    assert stub.calls == 3  # 1 failure + 2 successful chunks
+    assert stub_labels == {f"q{i}": "yes" for i in range(12)}
