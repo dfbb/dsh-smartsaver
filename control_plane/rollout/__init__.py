@@ -7,6 +7,7 @@ from control_plane.rollout.controller import (
     RolloutThresholds,
     TransitionAction,
     TransitionActionType,
+    resolve_fallback_bucket,
 )
 
 __all__ = [
@@ -17,4 +18,5 @@ __all__ = [
     "TransitionActionType",
     "assign_bucket",
     "hash_to_unit_interval",
+    "resolve_fallback_bucket",
 ]

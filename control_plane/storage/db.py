@@ -395,6 +395,53 @@ class SQLiteStore:
             ).fetchone()
             return str(row["bundle_sha256"]) if row is not None else None
 
+    @staticmethod
+    def _row_to_telemetry_dict(r: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "session_id": str(r["session_id"]),
+            "policy_version": (
+                str(r["policy_version"]) if r["policy_version"] is not None else None
+            ),
+            "bucket": str(r["bucket"]) if r["bucket"] is not None else None,
+            "route_source": str(r["route_source"]),
+            "misroute_suspected": int(r["misroute_suspected"] or 0),
+            "fallback_triggered": int(r["fallback_triggered"] or 0),
+            "execution_cost_usd": float(r["execution_cost_usd"] or 0.0),
+            "classifier_cost_usd": float(r["classifier_cost_usd"] or 0.0),
+            "cache_hit_ratio": (
+                float(r["cache_hit_ratio"])
+                if r["cache_hit_ratio"] is not None
+                else None
+            ),
+            "e2e_latency_ms": (
+                float(r["e2e_latency_ms"])
+                if r["e2e_latency_ms"] is not None
+                else None
+            ),
+            "clef_error": int(r["clef_error"] or 0),
+            "control_plane_error": int(r["control_plane_error"] or 0),
+            "extra_json": str(r["extra_json"]) if r["extra_json"] is not None else None,
+            "created_at": float(r["created_at"]),
+        }
+
+    def get_telemetry_since(self, since_ts: float) -> list[dict[str, Any]]:
+        """Fetch all telemetry rows in ``[since_ts, +inf)`` ordered chronologically."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT session_id, policy_version, bucket, route_source,
+                       misroute_suspected, fallback_triggered,
+                       execution_cost_usd, classifier_cost_usd,
+                       cache_hit_ratio, e2e_latency_ms,
+                       clef_error, control_plane_error, extra_json, created_at
+                FROM telemetry_events
+                WHERE created_at >= ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (float(since_ts),),
+            ).fetchall()
+            return [self._row_to_telemetry_dict(r) for r in rows]
+
     def get_bucket_telemetry_since(
         self,
         *,
@@ -407,7 +454,8 @@ class SQLiteStore:
             "bucket = ?"
             if policy_version is None
             else (
-                "((bucket = ? AND (policy_version IS NULL OR policy_version = ?)) "
+                "((bucket = ? AND (policy_version IS NULL OR policy_version = ? "
+                "OR (route_source = 'sidecar_fallback' AND policy_version = 'fallback'))) "
                 "OR (bucket IS NULL AND policy_version = ?))"
             )
         )
@@ -423,7 +471,7 @@ class SQLiteStore:
                        misroute_suspected, fallback_triggered,
                        execution_cost_usd, classifier_cost_usd,
                        cache_hit_ratio, e2e_latency_ms,
-                       clef_error, control_plane_error, created_at
+                       clef_error, control_plane_error, extra_json, created_at
                 FROM telemetry_events
                 WHERE created_at >= ?
                   AND {where_filter}
@@ -431,34 +479,7 @@ class SQLiteStore:
                 """,
                 params,
             ).fetchall()
-            return [
-                {
-                    "session_id": str(r["session_id"]),
-                    "policy_version": (
-                        str(r["policy_version"]) if r["policy_version"] is not None else None
-                    ),
-                    "bucket": str(r["bucket"]) if r["bucket"] is not None else None,
-                    "route_source": str(r["route_source"]),
-                    "misroute_suspected": int(r["misroute_suspected"] or 0),
-                    "fallback_triggered": int(r["fallback_triggered"] or 0),
-                    "execution_cost_usd": float(r["execution_cost_usd"] or 0.0),
-                    "classifier_cost_usd": float(r["classifier_cost_usd"] or 0.0),
-                    "cache_hit_ratio": (
-                        float(r["cache_hit_ratio"])
-                        if r["cache_hit_ratio"] is not None
-                        else None
-                    ),
-                    "e2e_latency_ms": (
-                        float(r["e2e_latency_ms"])
-                        if r["e2e_latency_ms"] is not None
-                        else None
-                    ),
-                    "clef_error": int(r["clef_error"] or 0),
-                    "control_plane_error": int(r["control_plane_error"] or 0),
-                    "created_at": float(r["created_at"]),
-                }
-                for r in rows
-            ]
+            return [self._row_to_telemetry_dict(r) for r in rows]
 
     def get_bucket_routing_latencies_since(
         self,

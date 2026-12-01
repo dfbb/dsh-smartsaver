@@ -50,7 +50,11 @@ from control_plane.policy_engine.cache_cost import (
 from control_plane.policy_engine.engine import PolicyEngine, encode_action_key
 from control_plane.privacy.redactor import redact_secrets
 from control_plane.rollout.bucketer import assign_bucket
-from control_plane.rollout.controller import RolloutController, RolloutThresholds
+from control_plane.rollout.controller import (
+    RolloutController,
+    RolloutThresholds,
+    resolve_fallback_bucket,
+)
 from control_plane.storage.db import ActiveRolloutState, BucketName, SQLiteStore
 
 logger = logging.getLogger(__name__)
@@ -720,11 +724,23 @@ def create_app(
             or (req.tool_error_count is not None and req.tool_error_count >= 2)
             or bool(req.user_correction_signal)
         )
+        resolved_bucket = req.bucket
+        if (
+            req.route_source == "sidecar_fallback"
+            and req.policy_version in (None, "fallback")
+            and req.bucket in (None, "stable")
+        ):
+            active_for_fb = store.get_active_state()
+            if active_for_fb is not None:
+                resolved_bucket = resolve_fallback_bucket(
+                    store, active_for_fb, req.session_id
+                )
+
         event_id = store.insert_telemetry_event(
             trace_id=req.trace_id,
             session_id=req.session_id,
             policy_version=req.policy_version,
-            bucket=req.bucket,
+            bucket=resolved_bucket,
             route_source=req.route_source,
             selected_model=req.selected_model,
             thinking=req.thinking,

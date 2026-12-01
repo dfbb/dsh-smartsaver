@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import math
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
+from control_plane.rollout.bucketer import hash_to_unit_interval
 from control_plane.storage.db import ActiveRolloutState, BucketName, SQLiteStore
 
 TransitionActionType = Literal[
@@ -113,22 +115,104 @@ def _percentile(values: Sequence[float], q: float) -> float | None:
     return ordered[lo] + frac * (ordered[hi] - ordered[lo])
 
 
+def resolve_fallback_bucket(
+    store: SQLiteStore,
+    state: ActiveRolloutState,
+    session_id: str,
+) -> BucketName:
+    """Resolve bucket for unattributed ``sidecar_fallback`` events via sticky binding or hash."""
+    existing = store.get_session_assignment(state.rollout_id, session_id)
+    if existing is not None:
+        if (
+            existing.bucket == "canary"
+            and state.canary_version is not None
+            and state.canary_ratio > 0.0
+            and existing.policy_version == state.canary_version
+        ):
+            return "canary"
+        return "stable"
+    if (
+        state.canary_version is not None
+        and state.canary_ratio > 0.0
+        and hash_to_unit_interval(state.rollout_id, session_id) < state.canary_ratio
+    ):
+        return "canary"
+    return "stable"
+
+
+def _attribute_telemetry_row(
+    store: SQLiteStore,
+    state: ActiveRolloutState,
+    row: Mapping[str, Any],
+) -> BucketName | None:
+    src = str(row["route_source"])
+    if src == "manual_override":
+        return None
+    bucket = row["bucket"]
+    pv = row["policy_version"]
+
+    if src == "sidecar_fallback" and pv in (None, "fallback"):
+        if bucket == "canary":
+            return "canary" if state.canary_version is not None else None
+        if bucket in (None, "stable"):
+            return resolve_fallback_bucket(store, state, str(row["session_id"]))
+        return None
+
+    if (bucket == "canary" and pv in (None, state.canary_version)) or (
+        bucket is None and state.canary_version is not None and pv == state.canary_version
+    ):
+        return "canary" if state.canary_version is not None else None
+
+    if (bucket == "stable" and pv in (None, state.stable_version)) or (
+        bucket is None and pv == state.stable_version
+    ):
+        return "stable"
+
+    return None
+
+
+def _extract_control_plane_extra_latencies(avail_rows: Sequence[Mapping[str, Any]]) -> list[float]:
+    latencies: list[float] = []
+    for row in avail_rows:
+        extra_raw = row.get("extra_json")
+        if not extra_raw:
+            continue
+        try:
+            extra_obj = json.loads(str(extra_raw))
+        except (ValueError, TypeError):
+            continue
+        if isinstance(extra_obj, Mapping):
+            val = extra_obj.get("control_plane_latency_ms")
+            if (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(float(val))
+            ):
+                latencies.append(float(val))
+    return latencies
+
+
 def _compute_bucket_metrics(
     store: SQLiteStore,
     *,
     bucket: BucketName,
     policy_version: str | None,
     since_ts: float,
+    rows: Sequence[Mapping[str, Any]] | None = None,
 ) -> BucketMetrics:
-    rows = store.get_bucket_telemetry_since(
-        bucket=bucket,
-        policy_version=policy_version,
-        since_ts=since_ts,
+    raw_rows = (
+        list(rows)
+        if rows is not None
+        else store.get_bucket_telemetry_since(
+            bucket=bucket,
+            policy_version=policy_version,
+            since_ts=since_ts,
+        )
     )
-    avail_rows = [r for r in rows if r["route_source"] != "manual_override"]
+    avail_rows = [r for r in raw_rows if r["route_source"] != "manual_override"]
     qual_rows = [r for r in avail_rows if r["route_source"] != "sidecar_fallback"]
 
-    by_session: dict[str, list[dict[str, object]]] = defaultdict(list)
+    by_session: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for row in qual_rows:
         by_session[str(row["session_id"])].append(row)
 
@@ -145,13 +229,13 @@ def _compute_bucket_metrics(
         if had_anomaly:
             anomalies += 1
         turn_costs = [
-            float(r["execution_cost_usd"]) + float(r["classifier_cost_usd"])  # type: ignore[arg-type]
+            float(r["execution_cost_usd"]) + float(r["classifier_cost_usd"])
             for r in s_rows
         ]
         total_session_cost += sum(turn_costs) / len(turn_costs)
 
         cache_vals = [
-            float(r["cache_hit_ratio"])  # type: ignore[arg-type]
+            float(r["cache_hit_ratio"])
             for r in s_rows
             if r["cache_hit_ratio"] is not None
         ]
@@ -182,6 +266,7 @@ def _compute_bucket_metrics(
     )
     error_rate = (error_count / avail_events) if avail_events > 0 else 0.0
 
+    # Strictly use control-plane routing latency (never LLM-turn telemetry e2e_latency_ms).
     rd_latencies = store.get_bucket_routing_latencies_since(
         bucket=bucket,
         policy_version=policy_version,
@@ -190,12 +275,8 @@ def _compute_bucket_metrics(
     if rd_latencies:
         p95_latency_ms = _percentile(rd_latencies, 95.0)
     else:
-        te_latencies = [
-            float(r["e2e_latency_ms"])  # type: ignore[arg-type]
-            for r in avail_rows
-            if r["e2e_latency_ms"] is not None
-        ]
-        p95_latency_ms = _percentile(te_latencies, 95.0)
+        cp_extra_latencies = _extract_control_plane_extra_latencies(avail_rows)
+        p95_latency_ms = _percentile(cp_extra_latencies, 95.0)
 
     return BucketMetrics(
         sessions=sessions,
@@ -396,17 +477,29 @@ class RolloutController:
                 self._last_transition = res
                 return res
 
+            stage_rows = self.store.get_telemetry_since(state.stage_started_at)
+            canary_rows: list[dict[str, Any]] = []
+            stable_rows: list[dict[str, Any]] = []
+            for row in stage_rows:
+                attributed = _attribute_telemetry_row(self.store, state, row)
+                if attributed == "canary":
+                    canary_rows.append(row)
+                elif attributed == "stable":
+                    stable_rows.append(row)
+
             canary_metrics = _compute_bucket_metrics(
                 self.store,
                 bucket="canary",
                 policy_version=canary_ver,
                 since_ts=state.stage_started_at,
+                rows=canary_rows,
             )
             stable_metrics = _compute_bucket_metrics(
                 self.store,
                 bucket="stable",
                 policy_version=state.stable_version,
                 since_ts=state.stage_started_at,
+                rows=stable_rows,
             )
 
             breaker_reasons = self._detect_breaker_reasons(

@@ -18,6 +18,7 @@ from control_plane.config_loader.loader import LoadedConfig, load_config
 from control_plane.jev_client.client import DecisionResult, QuestionSpec
 from control_plane.jev_client.questions import compute_questions_sha256
 from control_plane.policy_engine.engine import compute_bundle_sha256
+from control_plane.rollout.bucketer import hash_to_unit_interval
 from control_plane.rollout.controller import (
     RolloutController,
     RolloutThresholds,
@@ -475,11 +476,11 @@ def test_route_source_filtering_and_availability_error_rate_redline(tmp_path: Pa
         store2.close()
 
 
-def test_p95_latency_redline_prefers_routing_decisions_and_falls_back_to_telemetry(
+def test_p95_latency_redline_uses_routing_decisions_only_and_ignores_llm_e2e_latency(
     tmp_path: Path,
 ) -> None:
     # 1. When routing_decisions has canary rows, P95 uses clef_latency_ms + local_latency_ms
-    #    (ignoring slow LLM e2e_latency_ms, and tripping if routing_decisions P95 > 1200ms).
+    #    (ignoring slow LLM e2e_latency_ms=5000ms, and tripping if routing_decisions P95 > 1200ms).
     store1, ctrl1 = _make_rollout_env(tmp_path / "l1", stable="v1", canary="v2", started_at=0.0)
     try:
         _seed_bucket(
@@ -487,7 +488,7 @@ def test_p95_latency_redline_prefers_routing_decisions_and_falls_back_to_telemet
             "canary",
             n=20,
             cost=0.04,
-            e2e_latency_ms=4500.0,
+            e2e_latency_ms=5000.0,
             created_at=20.0,
         )
         for i in range(20):
@@ -536,7 +537,8 @@ def test_p95_latency_redline_prefers_routing_decisions_and_falls_back_to_telemet
     finally:
         store1.close()
 
-    # 2. When routing_decisions has NO canary rows, falls back to telemetry_events.e2e_latency_ms.
+    # 2. Negative test: even with NO routing_decisions rows, slow LLM-turn e2e_latency_ms=5000ms
+    #    in telemetry_events MUST NEVER trip the 1200ms control-plane P95 breaker!
     store2, ctrl2 = _make_rollout_env(tmp_path / "l2", stable="v1", canary="v2", started_at=0.0)
     try:
         _seed_bucket(
@@ -544,14 +546,37 @@ def test_p95_latency_redline_prefers_routing_decisions_and_falls_back_to_telemet
             "canary",
             n=10,
             cost=0.04,
-            e2e_latency_ms=1350.0,
+            e2e_latency_ms=5000.0,
             created_at=20.0,
         )
         res2 = ctrl2.evaluate_and_transition(now_ts=1000.0)
-        assert res2.action == "rollback_and_block"
-        assert "latency" in res2.reason
+        assert res2.action == "hold"
+        assert res2.canary_metrics is not None
+        assert res2.canary_metrics.p95_latency_ms is None
     finally:
         store2.close()
+
+    # 3. Optional dedicated extra_json["control_plane_latency_ms"] > 1200ms DOES trip when routing_decisions is absent.
+    store3, ctrl3 = _make_rollout_env(tmp_path / "l3", stable="v1", canary="v2", started_at=0.0)
+    try:
+        for i in range(10):
+            store3.insert_telemetry_event(
+                trace_id=f"cp-extra-{i}",
+                session_id=f"cp-extra-sess-{i}",
+                policy_version="v2",
+                bucket="canary",
+                route_source="sidecar_routed",
+                selected_model="deepseek-flash",
+                execution_cost_usd=0.04,
+                e2e_latency_ms=5000.0,
+                extra={"control_plane_latency_ms": 1350.0},
+                created_at=20.0 + i,
+            )
+        res3 = ctrl3.evaluate_and_transition(now_ts=1000.0)
+        assert res3.action == "rollback_and_block"
+        assert "latency" in res3.reason
+    finally:
+        store3.close()
 
 
 def test_atomic_rollback_and_persistence_across_reopen(
@@ -865,3 +890,186 @@ async def test_fastapi_telemetry_hook_triggers_rollback_and_status_exposure(
         assert st3.status_code == 200
         assert st3.json()["rollout"]["canary_version"] == "v2"
         assert st3.json()["last_rollout_transition"] is None
+
+
+@pytest.mark.asyncio
+async def test_real_plugin_sidecar_fallback_telemetry_attributed_via_assignments_and_hash(
+    tmp_path: Path,
+) -> None:
+    # 1. End-to-end HTTP POST /v1/telemetry with real TS-plugin-shaped sidecar_fallback payloads
+    #    (policy_version="fallback", bucket="stable" from SidecarClient, and bucket=None from index hydration).
+    app, v2_sha = _make_api_app(tmp_path / "http_fb", auto_evaluate_rollout=True)
+    store: SQLiteStore = app.state.store
+    ctrl: RolloutController = app.state.rollout_controller
+    ctrl.register_candidate("v2", bundle_sha256=v2_sha, now_ts=100.0)
+    active_state = store.get_active_state()
+    assert active_state is not None
+    rollout_id = active_state.rollout_id
+
+    canary_sids = [
+        f"fb-cand-{i}"
+        for i in range(100)
+        if hash_to_unit_interval(rollout_id, f"fb-cand-{i}") < 0.20
+    ]
+    stable_sids = [
+        f"fb-stab-{i}"
+        for i in range(100)
+        if hash_to_unit_interval(rollout_id, f"fb-stab-{i}") >= 0.20
+    ]
+    assert len(canary_sids) >= 3 and len(stable_sids) >= 2
+
+    # Pre-bind one canary session in session_assignments (as /v1/route does on turn 1),
+    # even using a session_id whose hash would not normally matter if ratio changed.
+    bound_canary_sid = canary_sids[0]
+    unbound_canary_sid = canary_sids[1]
+    unbound_stable_sid = stable_sids[0]
+    store.save_session_assignment(rollout_id, bound_canary_sid, "canary", "v2", assigned_at=105.0)
+
+    async with _asgi_client(app) as client:
+        # Seed 8 healthy sidecar_routed canary turns (total canary avail sessions will reach 10 with 2 fallbacks).
+        for idx in range(8):
+            r_ok = await client.post(
+                "/v1/telemetry",
+                json={
+                    "trace_id": f"ok-can-{idx}",
+                    "session_id": f"ok-can-sess-{idx}",
+                    "policy_version": "v2",
+                    "bucket": "canary",
+                    "route_source": "sidecar_routed",
+                    "selected_model": "deepseek-flash",
+                    "execution_cost_usd": 0.04,
+                    "classifier_cost_usd": 0.0002,
+                    "cache_hit_ratio": 0.85,
+                    "created_at": 110.0 + idx,
+                },
+            )
+            assert r_ok.status_code == 202
+
+        # A stable-hashed fallback payload with policy_version="fallback", bucket="stable" MUST stay stable.
+        r_fb_stable = await client.post(
+            "/v1/telemetry",
+            json={
+                "trace_id": "fb-stable-trace",
+                "session_id": unbound_stable_sid,
+                "policy_version": "fallback",
+                "bucket": "stable",
+                "route_source": "sidecar_fallback",
+                "selected_model": "claude-opus-5-5",
+                "thinking": "max",
+                "fallback_triggered": True,
+                "control_plane_error": True,
+                "created_at": 120.0,
+            },
+        )
+        assert r_fb_stable.status_code == 202
+        assert store.get_active_state().canary_version == "v2"  # type: ignore[union-attr]
+
+        # Bound canary session hits SidecarClient fallback: policy_version="fallback", bucket="stable" (1 error -> hold).
+        r_fb_c1 = await client.post(
+            "/v1/telemetry",
+            json={
+                "trace_id": "fb-can-trace-1",
+                "session_id": bound_canary_sid,
+                "policy_version": "fallback",
+                "bucket": "stable",
+                "route_source": "sidecar_fallback",
+                "selected_model": "claude-opus-5-5",
+                "thinking": "max",
+                "fallback_triggered": True,
+                "control_plane_error": True,
+                "created_at": 121.0,
+            },
+        )
+        assert r_fb_c1.status_code == 202
+        assert store.get_active_state().canary_version == "v2"  # type: ignore[union-attr]
+
+        # Unbound canary-hashed session hits hydrated fallback: policy_version="fallback", bucket=None -> 2nd canary error -> rollback!
+        r_fb_c2 = await client.post(
+            "/v1/telemetry",
+            json={
+                "trace_id": "fb-can-trace-2",
+                "session_id": unbound_canary_sid,
+                "policy_version": "fallback",
+                "bucket": None,
+                "route_source": "sidecar_fallback",
+                "selected_model": "claude-opus-5-5",
+                "thinking": "max",
+                "fallback_triggered": True,
+                "control_plane_error": True,
+                "created_at": 122.0,
+            },
+        )
+        assert r_fb_c2.status_code == 202
+
+        st = await client.get("/v1/status")
+        assert st.status_code == 200
+        sd = st.json()
+        assert sd["rollout"]["stable_version"] == "v1"
+        assert sd["rollout"]["canary_version"] is None
+        assert sd["last_rollout_transition"] is not None
+        assert sd["last_rollout_transition"]["action"] == "rollback_and_block"
+        assert "availability" in sd["last_rollout_transition"]["reason"]
+        assert len(sd["blocked_versions"]) == 1
+        assert sd["blocked_versions"][0]["version"] == "v2"
+
+        with contextlib.closing(sqlite3.connect(tmp_path / "http_fb" / "api.sqlite")) as conn:
+            fb_rows = dict(
+                conn.execute(
+                    "SELECT trace_id, bucket FROM telemetry_events WHERE trace_id LIKE 'fb-%'"
+                ).fetchall()
+            )
+        assert fb_rows == {
+            "fb-stable-trace": "stable",
+            "fb-can-trace-1": "canary",
+            "fb-can-trace-2": "canary",
+        }
+
+    # 2. Direct SQLiteStore insertion bypassing post_telemetry MUST also attribute fallback rows cleanly!
+    store2, ctrl2 = _make_rollout_env(tmp_path / "direct_fb", stable="v1", canary="v2", started_at=0.0)
+    try:
+        st2 = store2.get_active_state()
+        assert st2 is not None
+        r2_id = st2.rollout_id
+        cand_hash_sid = next(
+            f"dir-cand-{i}"
+            for i in range(100)
+            if hash_to_unit_interval(r2_id, f"dir-cand-{i}") < 0.20
+        )
+        stab_hash_sid = next(
+            f"dir-stab-{i}"
+            for i in range(100)
+            if hash_to_unit_interval(r2_id, f"dir-stab-{i}") >= 0.20
+        )
+        # Bind a session whose hash >= 0.20 directly to canary in session_assignments to test binding priority!
+        store2.save_session_assignment(r2_id, stab_hash_sid, "canary", "v2", assigned_at=5.0)
+        _seed_bucket(store2, "canary", n=8, cost=0.04, cache_hit=0.85, created_at=10.0)
+        store2.insert_telemetry_event(
+            trace_id="dir-fb-1",
+            session_id=stab_hash_sid,
+            policy_version="fallback",
+            bucket="stable",
+            route_source="sidecar_fallback",
+            selected_model="claude-opus-5-5",
+            fallback_triggered=True,
+            control_plane_error=True,
+            created_at=20.0,
+        )
+        store2.insert_telemetry_event(
+            trace_id="dir-fb-2",
+            session_id=cand_hash_sid,
+            policy_version="fallback",
+            bucket=None,
+            route_source="sidecar_fallback",
+            selected_model="claude-opus-5-5",
+            fallback_triggered=True,
+            control_plane_error=True,
+            created_at=21.0,
+        )
+        res_dir = ctrl2.evaluate_and_transition(now_ts=100.0)
+        assert res_dir.action == "rollback_and_block"
+        assert "availability" in res_dir.reason
+        assert res_dir.canary_metrics is not None
+        assert res_dir.canary_metrics.avail_sessions == 10
+        assert res_dir.canary_metrics.error_count == 2
+    finally:
+        store2.close()
