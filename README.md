@@ -1,5 +1,7 @@
 # dsh-smartsaver（DSH Adaptive Router）
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 `dsh-smartsaver` 是面向 **DeepSeek Harness (DSH)** 的本地单人自适应多模型路由系统。系统通过 **离线数据驱动特征发现与策略训练（Python）**、**本地低延迟控制面 Sidecar（FastAPI + SQLite WAL）** 以及 **零外部 DSH 依赖的独立 TypeScript 插件（`plugin/`）**，在严格守住任务成功率的前提下显著降低强模型推理成本，并内置 Prompt Cache 保护、Turn Pinning、跨模型家族上下文清洗与防小样本抖动的灰度熔断机制。
 
 ---
